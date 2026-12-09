@@ -534,13 +534,14 @@ defmodule Bash.AST.Pipeline do
   # Check if a single command is external (not a builtin or function) and has no redirects.
   # Commands with redirects need sequential execution to handle the redirect logic.
   # Commands blocked by command policy are not considered external for streaming purposes.
-  defp external_command?(%AST.Command{name: name, redirects: redirects}, session_state) do
+  defp external_command?(%AST.Command{name: name, redirects: redirects} = command, session_state) do
     if redirects != [] do
       false
     else
       command_name = Helpers.word_to_string(name, session_state)
 
-      not has_function?(command_name, session_state) and
+      not AST.Command.alias?(command, session_state) and
+        not has_function?(command_name, session_state) and
         not has_elixir_interop?(command_name, session_state) and
         not Builtin.implemented?(command_name) and
         CommandPolicy.command_allowed?(session_state.command_policy, command_name, :external)
@@ -679,9 +680,16 @@ defmodule Bash.AST.Pipeline do
     CommandPort.stream([name | args], opts)
   end
 
+  defp warn_if_not_found(command_name, session_state) do
+    if not String.contains?(command_name, "/") and System.find_executable(command_name) == nil do
+      Sink.write_stderr(session_state, "bash: #{command_name}: command not found\n")
+    end
+  end
+
   # Resolve command name, args, and environment from AST
   defp resolve_external_command(%AST.Command{name: name, args: args}, session_state) do
     command_name = Helpers.word_to_string(name, session_state)
+    warn_if_not_found(command_name, session_state)
     {expanded_args, _env_updates} = Helpers.expand_word_list(args, session_state)
 
     env =

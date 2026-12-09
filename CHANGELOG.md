@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Fix stdin for functions, `{ }` groups and subshells. Piped input, here-strings and heredocs now reach the commands in the body, which read it in order. Interop functions read only what they consume from `Bash.stream(:stdin)`. External commands in a `while` loop body still don't read the loop's input.
+- Fix `$?` on the right of `&&` and `||`, which was always 0.
+- Fix alias expansion. With `shopt -s expand_aliases`, an alias now runs in place of the command, including alias values with several commands or `{ }` groups. Command policies check the expanded command.
+- Fix aliases defined or removed in one run being lost. Only the last `alias` or `unalias` in a script took effect.
+- Fix `"$@"`, `"${arr[@]}"` and `"${!arr[@]}"` joining all values into one word. Each value is now its own word, in `for` loops, array literals and command arguments, and an empty list expands to no words.
+- Fix state set inside `&&`/`||` chains, `{ }` groups, `if`, `case`, loops and functions being lost after them. `shopt`, `set -o`, aliases, function definitions, traps and `set --` now persist as they do in Bash (except inside a subshell, and `set --` inside a function). `$?` is also updated between the statements of a body.
+- Fix a failing command ending the rest of a function, group, `if`, `case` or loop body. A non-zero exit, an unknown command or a failing `&&` chain now only sets `$?`, unless `set -e` is on.
+- Fix unknown commands printing nothing. They now print `bash: NAME: command not found` to stderr, as well as exiting 127.
+- Fix redirects on a function definition, like `f() { cat; } <<EOF` or `f() { ...; } > out`, being dropped. They now apply each time the function runs.
+- Fix a crash in C-style `for` loops after an assignment with an arithmetic side effect, like `x=$(( y=42 ))`.
+
 ## 0.6.0 (2026-10-13)
 
 - BREAKING - `Bash.Session.execute_async/3` now returns `{:ok, exec_ref}` instead of `:ok`. Pass the `Bash.Session.ExecRef` to `Bash.Session.await/2` to get the result. Only one foreground execution runs per session at a time; additional calls queue behind it and share state like sequential chunks of one script.

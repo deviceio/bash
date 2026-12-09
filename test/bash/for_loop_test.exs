@@ -181,5 +181,21 @@ defmodule Bash.ForLoopTest do
       assert Session.get_var(session, "total") == "123"
       assert Session.get_var(session, "x") == "3"
     end
+
+    test "C-style loop after an assignment from an arithmetic side effect",
+         %{session: session} do
+      script =
+        ~S|result=$(( y=42 )); for ((i=0; i<2; i++)); do echo "i=$i"; done; echo "$y $result"|
+
+      {:ok, result, ^session} = Bash.run(script, session)
+      assert Bash.stdout(result) == "i=0\ni=1\n42 42\n"
+    end
+
+    test "arrays changed in a C-style loop body stay arrays", %{session: session} do
+      script = ~S|a=(x y); for ((i=0; i<1; i++)); do a+=(z); done; echo "${#a[@]} ${a[2]}"|
+
+      {:ok, result, ^session} = Bash.run(script, session)
+      assert Bash.stdout(result) == "3 z\n"
+    end
   end
 end

@@ -20,13 +20,14 @@ defmodule Bash.AST.Function do
   alias Bash.AST
   alias Bash.Builtin.Trap
   alias Bash.CommandResult
-  alias Bash.Executor
+  alias Bash.Script
   alias Bash.Statement
 
   @type t :: %__MODULE__{
           meta: AST.Meta.t(),
           name: String.t(),
           body: Statement.t(),
+          redirects: [AST.Redirect.t()],
           exported: boolean(),
           exit_code: 0..255 | nil,
           state_updates: map()
@@ -36,19 +37,25 @@ defmodule Bash.AST.Function do
     :meta,
     :name,
     :body,
+    redirects: [],
     exported: false,
     exit_code: nil,
     state_updates: %{}
   ]
 
   @doc false
-  def execute(%__MODULE__{name: name, body: body, meta: meta} = ast, _stdin, _session_state) do
+  def execute(
+        %__MODULE__{name: name, body: body, redirects: redirects, meta: meta} = ast,
+        _stdin,
+        _session_state
+      ) do
     started_at = DateTime.utc_now()
 
     func_def = %__MODULE__{
       meta: nil,
       name: name,
-      body: body
+      body: body,
+      redirects: redirects
     }
 
     updates = %{function_updates: %{name => func_def}}
@@ -94,8 +101,16 @@ defmodule Bash.AST.Function do
     }
 
     pre_call_vars = Keyword.get(opts, :pre_prefix_vars) || session_state.variables
-    pre_call_funcs = session_state.functions
-    pre_call_working_dir = session_state.working_dir
+
+    pre_call = %{
+      variables: pre_call_vars,
+      functions: session_state.functions,
+      working_dir: session_state.working_dir,
+      options: session_state.options,
+      aliases: Map.get(session_state, :aliases, %{}),
+      traps: Map.get(session_state, :traps, %{}),
+      inherited_traps: inherited_traps
+    }
 
     # Build save frame for prefix/temp bindings so `unset` can restore them
     save_frame =
@@ -121,13 +136,22 @@ defmodule Bash.AST.Function do
         saved_vars: [save_frame | current_saved]
     }
 
+    {func_state, stdin_cleanup} =
+      AST.Helpers.setup_stdin_device(Keyword.get(opts, :stdin), func_state)
+
     executable_body = Enum.reject(func_def.body, &match?({:separator, _}, &1))
-    result = execute_body(executable_body, func_state, nil)
+
+    result =
+      try do
+        execute_body(executable_body, func_state, nil)
+      after
+        stdin_cleanup.()
+      end
 
     case result do
       {:return, exit_code, final_state} ->
         state_updates =
-          collect_global_updates(final_state, pre_call_vars, pre_call_funcs, pre_call_working_dir)
+          collect_global_updates(final_state, pre_call)
 
         {:ok,
          %CommandResult{
@@ -138,19 +162,19 @@ defmodule Bash.AST.Function do
 
       {:ok, last_result, final_state} ->
         state_updates =
-          collect_global_updates(final_state, pre_call_vars, pre_call_funcs, pre_call_working_dir)
+          collect_global_updates(final_state, pre_call)
 
         {:ok, last_result, state_updates}
 
       {:error, error_result, final_state} ->
         state_updates =
-          collect_global_updates(final_state, pre_call_vars, pre_call_funcs, pre_call_working_dir)
+          collect_global_updates(final_state, pre_call)
 
         {:error, error_result, state_updates}
 
       {:exit, exit_result, final_state} ->
         state_updates =
-          collect_global_updates(final_state, pre_call_vars, pre_call_funcs, pre_call_working_dir)
+          collect_global_updates(final_state, pre_call)
 
         {:exit, exit_result, state_updates}
     end
@@ -207,7 +231,16 @@ defmodule Bash.AST.Function do
   end
 
   defp execute_body([stmt | rest], state, _last_result) do
-    case Executor.execute(stmt, state) do
+    case AST.Helpers.execute_statement(stmt, state) do
+      {:chain_failed, result, state_updates} ->
+        updated_state = state |> apply_state_updates(state_updates) |> put_exit_status(result)
+
+        if AST.Helpers.errexit_should_halt?(result, updated_state.options, updated_state, nil) do
+          {:error, result, updated_state}
+        else
+          execute_body(rest, updated_state, result)
+        end
+
       {:ok, %CommandResult{command: "return", exit_code: exit_code}} ->
         {:return, exit_code, state}
 
@@ -215,14 +248,14 @@ defmodule Bash.AST.Function do
         if is_return_command?(result) do
           {:return, result.exit_code, state}
         else
-          execute_body(rest, state, result)
+          execute_body(rest, put_exit_status(state, result), result)
         end
 
       {:ok, result, state_updates} ->
         if is_return_command?(result) do
           {:return, result.exit_code, state}
         else
-          updated_state = apply_state_updates(state, state_updates)
+          updated_state = state |> apply_state_updates(state_updates) |> put_exit_status(result)
           execute_body(rest, updated_state, result)
         end
 
@@ -248,17 +281,19 @@ defmodule Bash.AST.Function do
     end
   end
 
-  defp collect_global_updates(final_state, pre_call_vars, pre_call_funcs, pre_call_working_dir) do
+  # Everything a function changes is global except its local variables and
+  # positional parameters, as in Bash
+  defp collect_global_updates(final_state, pre_call) do
     local_vars = Map.get(final_state, :local_vars, MapSet.new())
 
     changed_vars =
       final_state.variables
       |> Enum.reject(fn {name, _} -> MapSet.member?(local_vars, name) end)
-      |> Enum.filter(fn {name, var} -> Map.get(pre_call_vars, name) != var end)
+      |> Enum.filter(fn {name, var} -> Map.get(pre_call.variables, name) != var end)
       |> Map.new()
 
     unset_vars =
-      pre_call_vars
+      pre_call.variables
       |> Map.keys()
       |> Enum.reject(fn name -> MapSet.member?(local_vars, name) end)
       |> Enum.reject(fn name -> Map.has_key?(final_state.variables, name) end)
@@ -268,28 +303,49 @@ defmodule Bash.AST.Function do
 
     func_changes =
       final_state.functions
-      |> Enum.filter(fn {name, func} -> Map.get(pre_call_funcs, name) != func end)
+      |> Enum.filter(fn {name, func} -> Map.get(pre_call.functions, name) != func end)
       |> Map.new()
 
-    updates = %{}
+    %{}
+    |> put_if_changed(:variables, var_updates, %{})
+    |> put_if_changed(:function_updates, func_changes, %{})
+    |> put_if_changed(:working_dir, final_state.working_dir, pre_call.working_dir)
+    |> put_if_changed(:options, final_state.options, pre_call.options)
+    |> put_if_changed(:alias_updates, alias_changes(final_state, pre_call), %{})
+    |> put_if_changed(:traps, global_traps(final_state, pre_call), pre_call.traps)
+  end
 
-    updates =
-      if map_size(var_updates) > 0,
-        do: Map.put(updates, :variables, var_updates),
-        else: updates
+  defp put_if_changed(updates, _key, unchanged, unchanged), do: updates
+  defp put_if_changed(updates, key, value, _unchanged), do: Map.put(updates, key, value)
 
-    updates =
-      if map_size(func_changes) > 0,
-        do: Map.put(updates, :function_updates, func_changes),
-        else: updates
+  defp alias_changes(final_state, pre_call) do
+    aliases = Map.get(final_state, :aliases, %{})
+    removed = for {name, _} <- pre_call.aliases, not Map.has_key?(aliases, name), do: {name, nil}
 
-    if final_state.working_dir != pre_call_working_dir,
-      do: Map.put(updates, :working_dir, final_state.working_dir),
-      else: updates
+    aliases
+    |> Map.filter(fn {name, value} -> Map.get(pre_call.aliases, name) != value end)
+    |> Map.merge(Map.new(removed))
+  end
+
+  # The function only sees the traps it inherits, so apply what it changed in
+  # them to the caller's traps
+  defp global_traps(final_state, pre_call) do
+    traps = Map.get(final_state, :traps, %{})
+    removed = Map.keys(pre_call.inherited_traps) -- Map.keys(traps)
+
+    changed =
+      Map.filter(traps, fn {signal, action} ->
+        Map.get(pre_call.inherited_traps, signal) != action
+      end)
+
+    pre_call.traps |> Map.drop(removed) |> Map.merge(changed)
   end
 
   defp apply_state_updates(state, updates) do
+    session_updates = Map.take(updates, [:options, :alias_updates, :traps, :special_vars_updates])
+
     state
+    |> Script.apply_updates_to_session(session_updates)
     |> maybe_update_working_dir(updates)
     |> maybe_update_variables(updates)
     |> maybe_update_functions(updates)
@@ -353,6 +409,12 @@ defmodule Bash.AST.Function do
 
   defp maybe_push_save_frame(state, _), do: state
 
+  defp put_exit_status(state, %{exit_code: exit_code}) when is_integer(exit_code) do
+    %{state | special_vars: Map.put(state.special_vars, "?", exit_code)}
+  end
+
+  defp put_exit_status(state, _result), do: state
+
   defp is_return_command?(%CommandResult{command: "return"}), do: true
 
   defp is_return_command?(%AST.Command{name: %AST.Word{parts: [{:literal, "return"}]}}), do: true
@@ -360,14 +422,16 @@ defmodule Bash.AST.Function do
   defp is_return_command?(_), do: false
 
   defimpl String.Chars do
-    def to_string(%{name: name, body: body}) do
+    def to_string(%{name: name, body: body, redirects: redirects}) do
       body_str =
         body
         |> Enum.reject(&match?({:separator, _}, &1))
         |> Enum.map(&Kernel.to_string/1)
         |> Enum.join("\n  ")
 
-      "function #{name} {\n  #{body_str}\n}"
+      redirects_str = Enum.map_join(redirects || [], "", &(" " <> Kernel.to_string(&1)))
+
+      "function #{name} {\n  #{body_str}\n}#{redirects_str}"
     end
   end
 
