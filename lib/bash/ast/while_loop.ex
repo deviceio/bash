@@ -25,9 +25,9 @@ defmodule Bash.AST.WhileLoop do
   alias Bash.CommandResult
   alias Bash.Executor
   alias Bash.Filesystem
+  alias Bash.Script
   alias Bash.Statement
   alias Bash.Telemetry
-  alias Bash.Variable
 
   @type t :: %__MODULE__{
           meta: AST.Meta.t(),
@@ -105,40 +105,33 @@ defmodule Bash.AST.WhileLoop do
     completed_at = DateTime.utc_now()
 
     case loop_result do
-      {:ok, result, env_updates, iter_count} ->
+      {:ok, result, updates, iter_count} ->
         executed_ast = %{
           ast
           | exit_code: result.exit_code,
-            state_updates: %{
-              variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-            },
+            state_updates: updates,
             iteration_count: iter_count,
             meta: AST.Meta.mark_evaluated(ast.meta, started_at, completed_at)
         }
 
-        {:ok, executed_ast,
-         %{variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)}}
+        {:ok, executed_ast, updates}
 
-      {:exit, result, env_updates, iter_count} ->
+      {:exit, result, updates, iter_count} ->
         executed_ast = %{
           ast
           | exit_code: result.exit_code,
-            state_updates: %{
-              variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-            },
+            state_updates: updates,
             iteration_count: iter_count,
             meta: AST.Meta.mark_evaluated(ast.meta, started_at, completed_at)
         }
 
         {:exit, executed_ast}
 
-      {:break, _result, levels, env_updates, iter_count} ->
+      {:break, _result, levels, updates, iter_count} ->
         executed_ast = %{
           ast
           | exit_code: 0,
-            state_updates: %{
-              variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-            },
+            state_updates: updates,
             iteration_count: iter_count,
             meta: AST.Meta.mark_evaluated(ast.meta, started_at, completed_at)
         }
@@ -146,17 +139,14 @@ defmodule Bash.AST.WhileLoop do
         if levels > 1 do
           {:break, executed_ast, levels - 1}
         else
-          {:ok, executed_ast,
-           %{variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)}}
+          {:ok, executed_ast, updates}
         end
 
-      {:continue, _result, levels, env_updates, iter_count} ->
+      {:continue, _result, levels, updates, iter_count} ->
         executed_ast = %{
           ast
           | exit_code: 0,
-            state_updates: %{
-              variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-            },
+            state_updates: updates,
             iteration_count: iter_count,
             meta: AST.Meta.mark_evaluated(ast.meta, started_at, completed_at)
         }
@@ -164,8 +154,7 @@ defmodule Bash.AST.WhileLoop do
         if levels > 1 do
           {:continue, executed_ast, levels - 1}
         else
-          {:ok, executed_ast,
-           %{variables: Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)}}
+          {:ok, executed_ast, updates}
         end
 
       {:return, result} ->
@@ -213,7 +202,7 @@ defmodule Bash.AST.WhileLoop do
          body,
          until_mode,
          session_state,
-         env_updates,
+         updates,
          iteration,
          effective_stdin
        ) do
@@ -229,31 +218,16 @@ defmodule Bash.AST.WhileLoop do
 
       {:error, %CommandResult{exit_code: 1, error: :loop_limit_exceeded}}
     else
-      stmt_new_variables =
-        Map.merge(
-          session_state.variables,
-          Map.new(env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-        )
-
-      stmt_session = %{session_state | variables: stmt_new_variables}
-
-      condition_state = Helpers.suppress_errexit(stmt_session)
+      condition_state =
+        session_state
+        |> Script.apply_updates_to_session(updates)
+        |> Helpers.suppress_errexit()
 
       case Executor.execute(condition, condition_state, effective_stdin) do
-        {:ok, result, updates} ->
-          var_from_cond = Map.get(updates, :variables, %{})
-
-          var_values =
-            Map.new(var_from_cond, fn {k, v} ->
-              val = Variable.get(v, nil)
-              {k, if(is_binary(val), do: val, else: "")}
-            end)
-
-          merged = Map.merge(env_updates, var_values)
-
+        {:ok, result, cond_updates} ->
           evaluate_while_condition(
             result.exit_code,
-            merged,
+            Script.merge_state_updates(updates, cond_updates),
             condition,
             body,
             until_mode,
@@ -265,7 +239,7 @@ defmodule Bash.AST.WhileLoop do
         {:ok, result} ->
           evaluate_while_condition(
             result.exit_code,
-            env_updates,
+            updates,
             condition,
             body,
             until_mode,
@@ -274,20 +248,10 @@ defmodule Bash.AST.WhileLoop do
             effective_stdin
           )
 
-        {:error, result, updates} ->
-          var_from_cond = Map.get(updates, :variables, %{})
-
-          var_values =
-            Map.new(var_from_cond, fn {k, v} ->
-              val = Variable.get(v, nil)
-              {k, if(is_binary(val), do: val, else: "")}
-            end)
-
-          merged = Map.merge(env_updates, var_values)
-
+        {:error, result, cond_updates} ->
           evaluate_while_condition(
             result.exit_code || 1,
-            merged,
+            Script.merge_state_updates(updates, cond_updates),
             condition,
             body,
             until_mode,
@@ -299,7 +263,7 @@ defmodule Bash.AST.WhileLoop do
         {:error, result} ->
           evaluate_while_condition(
             result.exit_code || 1,
-            env_updates,
+            updates,
             condition,
             body,
             until_mode,
@@ -309,17 +273,17 @@ defmodule Bash.AST.WhileLoop do
           )
 
         {:break, result, levels} ->
-          {:break, result, levels, env_updates, iteration}
+          {:break, result, levels, updates, iteration}
 
         {:continue, result, levels} ->
-          {:continue, result, levels, env_updates, iteration}
+          {:continue, result, levels, updates, iteration}
       end
     end
   end
 
   defp evaluate_while_condition(
          exit_code,
-         updated_env,
+         updates,
          condition,
          body,
          until_mode,
@@ -332,39 +296,36 @@ defmodule Bash.AST.WhileLoop do
     should_continue = if until_mode, do: exit_code != 0, else: exit_code == 0
 
     if should_continue do
-      body_new_variables =
-        Map.merge(
-          session_state.variables,
-          Map.new(updated_env, fn {k, v} -> {k, Variable.new(v)} end)
-        )
+      body_session = Script.apply_updates_to_session(session_state, updates)
 
-      body_session = %{session_state | variables: body_new_variables}
-
-      case execute_loop_body(body, body_session, updated_env) do
-        {:ok, _result, body_env} ->
+      case Helpers.execute_loop_body(body, body_session, %{}) do
+        {:ok, _result, body_updates} ->
           execute_while_loop(
             condition,
             body,
             until_mode,
             session_state,
-            body_env,
+            Script.merge_state_updates(updates, body_updates),
             iteration + 1,
             effective_stdin
           )
 
-        {:break, result, levels, body_env} ->
-          {:break, result, levels, body_env, iteration + 1}
+        {:break, result, levels, body_updates} ->
+          {:break, result, levels, Script.merge_state_updates(updates, body_updates),
+           iteration + 1}
 
-        {:continue, result, levels, body_env} ->
+        {:continue, result, levels, body_updates} ->
+          updates = Script.merge_state_updates(updates, body_updates)
+
           if levels > 1 do
-            {:continue, result, levels, body_env, iteration + 1}
+            {:continue, result, levels, updates, iteration + 1}
           else
             execute_while_loop(
               condition,
               body,
               until_mode,
               session_state,
-              body_env,
+              updates,
               iteration + 1,
               effective_stdin
             )
@@ -373,96 +334,14 @@ defmodule Bash.AST.WhileLoop do
         {:return, result} ->
           {:return, result}
 
-        {:exit, result, body_env} ->
-          {:exit, result, body_env, iteration + 1}
+        {:exit, result, body_updates} ->
+          {:exit, result, Script.merge_state_updates(updates, body_updates), iteration + 1}
 
         {:error, result} ->
           {:error, result}
       end
     else
-      {:ok, %CommandResult{exit_code: 0}, updated_env, iteration}
-    end
-  end
-
-  defp execute_loop_body(stmts, session_state, env_acc, last_exit \\ 0)
-
-  defp execute_loop_body([], _session, env_acc, last_exit) do
-    {:ok, %{exit_code: last_exit}, env_acc}
-  end
-
-  defp execute_loop_body([stmt | rest], session_state, env_acc, _last_exit) do
-    stmt_new_variables =
-      Map.merge(
-        session_state.variables,
-        Map.new(env_acc, fn {k, v} -> {k, Variable.new(v)} end)
-      )
-
-    stmt_session = %{session_state | variables: stmt_new_variables}
-
-    case Executor.execute(stmt, stmt_session, nil) do
-      {:ok, result, updates} ->
-        var_updates = Map.get(updates, :variables, %{})
-
-        new_options =
-          if Map.has_key?(updates, :options), do: updates.options, else: session_state.options
-
-        var_values =
-          Map.new(var_updates, fn {k, v} ->
-            val = Variable.get(v, nil)
-            {k, if(is_binary(val), do: val, else: "")}
-          end)
-
-        new_env = Map.merge(env_acc, var_values)
-
-        if Helpers.errexit_should_halt?(result, new_options, stmt_session, stmt) do
-          {:exit, %{exit_code: result.exit_code}, new_env}
-        else
-          new_session = %{session_state | options: new_options}
-          execute_loop_body(rest, new_session, new_env, result.exit_code || 0)
-        end
-
-      {:ok, result} ->
-        if Helpers.errexit_should_halt?(result, session_state.options, stmt_session, stmt) do
-          {:exit, %{exit_code: result.exit_code}, env_acc}
-        else
-          execute_loop_body(rest, session_state, env_acc, result.exit_code || 0)
-        end
-
-      {:break, result, levels} ->
-        merged_env = merge_state_updates_to_env(env_acc, result)
-        {:break, %{exit_code: result.exit_code}, levels, merged_env}
-
-      {:continue, result, levels} ->
-        merged_env = merge_state_updates_to_env(env_acc, result)
-        {:continue, %{exit_code: result.exit_code}, levels, merged_env}
-
-      {:return, result} ->
-        {:return, result}
-
-      {:exit, result} ->
-        {:exit, %{exit_code: result.exit_code}, env_acc}
-
-      {:exit, result, _updates} ->
-        {:exit, %{exit_code: result.exit_code}, env_acc}
-
-      {:error, result} ->
-        {:error, result}
-    end
-  end
-
-  defp merge_state_updates_to_env(env_acc, result) do
-    case Map.get(result, :state_updates) do
-      %{variables: vars} when is_map(vars) ->
-        var_values =
-          Map.new(vars, fn {k, v} ->
-            val = Variable.get(v, nil)
-            {k, if(is_binary(val), do: val, else: "")}
-          end)
-
-        Map.merge(env_acc, var_values)
-
-      _ ->
-        env_acc
+      {:ok, %CommandResult{exit_code: 0}, updates, iteration}
     end
   end
 

@@ -137,14 +137,6 @@ defmodule Bash.CommandPort do
                error: nil
              }}
 
-          {:ok, 127} ->
-            {:error,
-             %CommandResult{
-               command: Enum.join(cmd_parts, " "),
-               exit_code: 127,
-               error: :command_not_found
-             }}
-
           {:ok, exit_code} ->
             {:error,
              %CommandResult{

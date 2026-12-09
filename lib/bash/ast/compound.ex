@@ -50,6 +50,7 @@ defmodule Bash.AST.Compound do
   alias Bash.AST.Helpers
   alias Bash.CommandResult
   alias Bash.Executor
+  alias Bash.Script
   alias Bash.Sink
   @type kind :: :subshell | :group | :operand | :sequential
 
@@ -142,7 +143,7 @@ defmodule Bash.AST.Compound do
     }
 
     # If we have piped stdin, set up a StringIO device for the read builtin
-    {stdin_session, stdin_cleanup} = setup_stdin_device(stdin, subshell_state)
+    {stdin_session, stdin_cleanup} = Helpers.setup_stdin_device(stdin, subshell_state)
 
     # Apply output redirects to sinks
     {redirect_session, redirect_cleanup, redirect_error} =
@@ -194,7 +195,7 @@ defmodule Bash.AST.Compound do
         session_state
       ) do
     # If we have piped stdin, set up a StringIO device for the read builtin
-    {stdin_session, stdin_cleanup} = setup_stdin_device(stdin, session_state)
+    {stdin_session, stdin_cleanup} = Helpers.setup_stdin_device(stdin, session_state)
 
     try do
       # Apply output redirects to sinks (e.g., { cmd; } > /dev/null 2>&1)
@@ -211,7 +212,7 @@ defmodule Bash.AST.Compound do
 
           # If input redirect produced stdin, set up a device for read builtin
           {input_session, input_cleanup} =
-            setup_stdin_device(effective_stdin, redirect_session)
+            Helpers.setup_stdin_device(effective_stdin, redirect_session)
 
           try do
             Helpers.execute_body(statements, input_session, %{})
@@ -247,40 +248,26 @@ defmodule Bash.AST.Compound do
   # Implements short-circuit evaluation:
   # - && (and): execute next only if previous succeeded (exit_code == 0)
   # - || (or): execute next only if previous failed (exit_code != 0)
+  # Every state update (variables, options, functions, aliases, traps, ...)
+  # is passed to the next command and returned from the chain.
   # Output goes directly to sinks during execution
-  defp execute_compound_operand(statements, session_state, var_updates) do
-    execute_compound_operand(statements, session_state, var_updates, nil)
+  defp execute_compound_operand([], _session_state, updates) do
+    {:ok, %CommandResult{command: nil, exit_code: 0, error: nil}, updates}
   end
 
-  defp execute_compound_operand([], _session_state, var_updates, working_dir) do
-    updates = %{variables: var_updates}
-    updates = if working_dir, do: Map.put(updates, :working_dir, working_dir), else: updates
-
-    {:ok,
-     %CommandResult{
-       command: nil,
-       exit_code: 0,
-       error: nil
-     }, updates}
-  end
-
-  defp execute_compound_operand([statement], session_state, var_updates, working_dir) do
-    updated_session = apply_updates_to_session(session_state, var_updates, working_dir)
+  defp execute_compound_operand([statement], session_state, updates) do
+    updated_session = Script.apply_updates_to_session(session_state, updates)
 
     case Executor.execute(statement, updated_session, nil) do
-      {:ok, result, updates} ->
-        var_from_stmt = Map.get(updates, :variables, %{})
-        wd_from_stmt = Map.get(updates, :working_dir)
-        merged_var = Map.merge(var_updates, var_from_stmt)
-        final_wd = wd_from_stmt || working_dir
+      {:ok, result, stmt_updates} ->
         # Last command in &&/|| chain: use :ok for success, :error for failure
         # so the caller can distinguish from short-circuit (which always uses :ok)
         status = if (result.exit_code || 0) == 0, do: :ok, else: :error
-        build_result({status, result}, merged_var, final_wd)
+        {status, result, Script.merge_state_updates(updates, stmt_updates)}
 
       {:ok, result} ->
         status = if (result.exit_code || 0) == 0, do: :ok, else: :error
-        build_result({status, result}, var_updates, working_dir)
+        {status, result, updates}
 
       {:error, result} ->
         {:error, result}
@@ -302,67 +289,26 @@ defmodule Bash.AST.Compound do
   defp execute_compound_operand(
          [statement, {:operator, operator} | rest],
          session_state,
-         var_updates,
-         working_dir
+         updates
        ) do
-    updated_session = apply_updates_to_session(session_state, var_updates, working_dir)
+    updated_session = Script.apply_updates_to_session(session_state, updates)
     # Suppress errexit for non-last commands in &&/|| chains (POSIX rule)
     suppressed_session = Helpers.suppress_errexit(updated_session)
 
     case Executor.execute(statement, suppressed_session, nil) do
-      {:ok, result, updates} ->
-        var_from_stmt = Map.get(updates, :variables, %{})
-        wd_from_stmt = Map.get(updates, :working_dir)
-        merged_var = Map.merge(var_updates, var_from_stmt)
-        merged_wd = wd_from_stmt || working_dir
-
-        decide_continue(
-          result.exit_code,
-          operator,
-          rest,
-          session_state,
-          merged_var,
-          merged_wd,
-          result
-        )
+      {:ok, result, stmt_updates} ->
+        updates = Script.merge_state_updates(updates, stmt_updates)
+        decide_continue(result.exit_code, operator, rest, session_state, updates, result)
 
       {:ok, result} ->
-        decide_continue(
-          result.exit_code,
-          operator,
-          rest,
-          session_state,
-          var_updates,
-          working_dir,
-          result
-        )
+        decide_continue(result.exit_code, operator, rest, session_state, updates, result)
 
-      {:error, result, updates} ->
-        var_from_stmt = Map.get(updates, :variables, %{})
-        wd_from_stmt = Map.get(updates, :working_dir)
-        merged_var = Map.merge(var_updates, var_from_stmt)
-        merged_wd = wd_from_stmt || working_dir
-
-        decide_continue(
-          result.exit_code || 1,
-          operator,
-          rest,
-          session_state,
-          merged_var,
-          merged_wd,
-          result
-        )
+      {:error, result, stmt_updates} ->
+        updates = Script.merge_state_updates(updates, stmt_updates)
+        decide_continue(result.exit_code || 1, operator, rest, session_state, updates, result)
 
       {:error, result} ->
-        decide_continue(
-          result.exit_code || 1,
-          operator,
-          rest,
-          session_state,
-          var_updates,
-          working_dir,
-          result
-        )
+        decide_continue(result.exit_code || 1, operator, rest, session_state, updates, result)
 
       {:return, _result} = ret ->
         ret
@@ -378,75 +324,32 @@ defmodule Bash.AST.Compound do
     end
   end
 
-  defp build_result({status, result}, var_updates, working_dir) do
-    updates = %{variables: var_updates}
-    updates = if working_dir, do: Map.put(updates, :working_dir, working_dir), else: updates
-    {status, result, updates}
-  end
-
-  defp apply_updates_to_session(session_state, var_updates, working_dir) do
-    new_variables =
-      session_state.variables
-      |> Map.merge(var_updates)
-      |> Map.reject(fn {_k, v} -> is_nil(v) end)
-
-    session = %{session_state | variables: new_variables}
-    if working_dir, do: %{session | working_dir: working_dir}, else: session
-  end
-
-  defp decide_continue(
-         exit_code,
-         operator,
-         rest,
-         session_state,
-         var_updates,
-         working_dir,
-         last_result
-       ) do
+  defp decide_continue(exit_code, operator, rest, session_state, updates, last_result) do
     cond do
       should_execute?(exit_code, operator) ->
-        execute_compound_operand(rest, session_state, var_updates, working_dir)
+        updates =
+          Script.merge_state_updates(updates, %{special_vars_updates: %{"?" => exit_code}})
+
+        execute_compound_operand(rest, session_state, updates)
 
       rest == [] ->
-        build_result({:ok, last_result}, var_updates, working_dir)
+        {:ok, last_result, updates}
 
       true ->
-        skip_and_continue(
-          exit_code,
-          rest,
-          session_state,
-          var_updates,
-          working_dir,
-          last_result
-        )
+        skip_and_continue(exit_code, rest, session_state, updates, last_result)
     end
   end
 
   defp should_execute?(exit_code, :and), do: exit_code == 0
   defp should_execute?(exit_code, :or), do: exit_code != 0
 
-  defp skip_and_continue(
-         exit_code,
-         rest,
-         session_state,
-         var_updates,
-         working_dir,
-         last_result
-       ) do
+  defp skip_and_continue(exit_code, rest, session_state, updates, last_result) do
     case find_next_operator(rest) do
       {next_op, remaining} ->
-        decide_continue(
-          exit_code,
-          next_op,
-          remaining,
-          session_state,
-          var_updates,
-          working_dir,
-          last_result
-        )
+        decide_continue(exit_code, next_op, remaining, session_state, updates, last_result)
 
       nil ->
-        build_result({:ok, last_result}, var_updates, working_dir)
+        {:ok, last_result, updates}
     end
   end
 
@@ -456,26 +359,6 @@ defmodule Bash.AST.Compound do
   defp find_next_operator([_cmd]), do: nil
   defp find_next_operator([_cmd, {:operator, op} | rest]), do: {op, rest}
   defp find_next_operator([_cmd | rest]), do: find_next_operator(rest)
-
-  # Set up stdin device for command groups receiving piped input
-  # Opens a StringIO device that read builtin can consume line by line
-  # Returns {modified_session_state, cleanup_fn}
-  defp setup_stdin_device(stdin, session_state)
-       when is_binary(stdin) and stdin != "" do
-    {:ok, device} = StringIO.open(stdin)
-    new_session = Map.put(session_state, :stdin_device, device)
-    cleanup_fn = fn -> StringIO.close(device) end
-    {new_session, cleanup_fn}
-  end
-
-  defp setup_stdin_device(%Bash.Pipe{} = pipe, session_state) do
-    new_session = Map.put(session_state, :pipe_stdin, pipe)
-    {new_session, fn -> :ok end}
-  end
-
-  defp setup_stdin_device(_stdin, session_state) do
-    {session_state, fn -> :ok end}
-  end
 
   defimpl String.Chars do
     # Filter separator tuples (used for formatting, not for simple string conversion)

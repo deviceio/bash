@@ -150,6 +150,21 @@ defmodule Bash.CompoundTest do
       assert result.exit_code == 0
       assert get_stdout(result) == ""
     end
+
+    test "$? on the right of || is the left command's exit status", %{session: session} do
+      result = run_script(session, ~S[false || echo "status=$?"])
+      assert get_stdout(result) == "status=1\n"
+    end
+
+    test "$? on the right of || keeps a non-1 exit status", %{session: session} do
+      result = run_script(session, ~S[(exit 3) || echo "status=$?"])
+      assert get_stdout(result) == "status=3\n"
+    end
+
+    test "$? after a skipped && command is the last status that ran", %{session: session} do
+      result = run_script(session, ~S[false && echo skipped || echo "status=$?"])
+      assert get_stdout(result) == "status=1\n"
+    end
   end
 
   describe "execution with mixed && and ||" do
@@ -172,6 +187,11 @@ defmodule Bash.CompoundTest do
       assert result.exit_code == 0
       # false fails, && skips success, || sees failure so fallback runs
       assert get_stdout(result) == "fallback\n"
+    end
+
+    test "$? on the right of && is 0", %{session: session} do
+      result = run_script(session, ~S[(exit 0) && echo "status=$?"])
+      assert get_stdout(result) == "status=0\n"
     end
   end
 

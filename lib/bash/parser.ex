@@ -204,9 +204,16 @@ defmodule Bash.Parser do
   end
 
   defp resolve_heredoc_in_stmt(%Function{} = func, content, delimiter) do
-    case resolve_heredoc_in_commands(func.body, content, delimiter, []) do
-      {:resolved, new_body} -> {:resolved, %{func | body: new_body}}
-      :not_found -> :not_found
+    # Try redirects on the definition first (`f() { cat; } <<EOF`)
+    case resolve_heredoc_in_redirects(func.redirects, content, delimiter) do
+      {:resolved, new_redirects} ->
+        {:resolved, %{func | redirects: new_redirects}}
+
+      :not_found ->
+        case resolve_heredoc_in_commands(func.body, content, delimiter, []) do
+          {:resolved, new_body} -> {:resolved, %{func | body: new_body}}
+          :not_found -> :not_found
+        end
     end
   end
 
@@ -2564,16 +2571,21 @@ defmodule Bash.Parser do
 
   defp parse_function_body_and_build(state, func_name, line, col) do
     with {:ok, body, new_state} <- parse_command(state) do
-      statements =
+      # Redirects after a { } body (`f() { ...; } > out`) apply on every call
+      {statements, redirects} =
         case body do
-          %AST.Compound{kind: :group, statements: stmts} -> stmts
-          other -> [other]
+          %AST.Compound{kind: :group, statements: stmts, redirects: redirects} ->
+            {stmts, redirects || []}
+
+          other ->
+            {[other], []}
         end
 
       func = %Function{
         meta: AST.meta(line, col),
         name: func_name,
-        body: statements
+        body: statements,
+        redirects: redirects
       }
 
       {:ok, func, new_state}

@@ -116,7 +116,13 @@ defmodule Bash.AST.Assignment do
 
   defp merge_updates(assignment_updates, value_updates) do
     existing_vars = Map.get(assignment_updates, :variables, %{})
-    value_vars = Map.new(value_updates, fn {k, v} -> {k, Bash.Variable.new(v)} end)
+    # Expansion side effects such as $(( y=42 )) are already Variables
+    value_vars =
+      Map.new(value_updates, fn
+        {k, %Bash.Variable{} = v} -> {k, v}
+        {k, v} -> {k, Bash.Variable.new(v)}
+      end)
+
     merged_vars = Map.merge(value_vars, existing_vars)
     Map.put(assignment_updates, :variables, merged_vars)
   end

@@ -131,6 +131,12 @@ defmodule Bash.Session do
     positional_params: [[]],
     # When set, read builtin uses IO.binread(device, :line) for line-by-line reading
     stdin_device: nil,
+    # The stdin_device a function, group or subshell set up from its own stdin.
+    # External commands drain stdin_device only while it is this device, so
+    # externals in while-loop bodies don't swallow the loop's input.
+    external_stdin_device: nil,
+    # Names of the aliases being expanded, so an alias isn't expanded inside itself
+    expanding_aliases: [],
     # Callback for starting background jobs synchronously (used by Script executor)
     start_background_job_fn: nil,
     signal_jobs_fn: nil,
@@ -173,6 +179,8 @@ defmodule Bash.Session do
           filesystem: Filesystem.t(),
           call_timeout: timeout(),
           stdin_device: pid() | nil,
+          external_stdin_device: pid() | nil,
+          expanding_aliases: [String.t()],
           jobs: %{pos_integer() => pid()},
           next_job_number: pos_integer(),
           current_job: pos_integer() | nil,

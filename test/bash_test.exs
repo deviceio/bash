@@ -276,6 +276,39 @@ defmodule BashTest do
       result = Bash.run("nonexistent_cmd_xyz", session)
       assert Bash.exit_code(result) == 127
     end
+
+    test "command not found writes an error to stderr", %{session: session} do
+      result = Bash.run("nonexistent_cmd_xyz arg", session)
+      assert Bash.stderr(result) == "bash: nonexistent_cmd_xyz: command not found\n"
+    end
+
+    test "command not found in a pipeline writes an error to stderr", %{session: session} do
+      result = Bash.run("nonexistent_cmd_xyz | cat", session)
+      assert Bash.stderr(result) =~ "bash: nonexistent_cmd_xyz: command not found\n"
+    end
+
+    test "command not found doesn't end a group or function body", %{session: session} do
+      script = ~S"""
+      { nonexistent_cmd_xyz 2>/dev/null; echo "group=$?"; }
+      f() { nonexistent_cmd_xyz 2>/dev/null; echo "function=$?"; }
+      f
+      """
+
+      assert Bash.stdout(Bash.run(script, session)) == "group=127\nfunction=127\n"
+    end
+
+    test "a failing external command doesn't end a group or function body",
+         %{session: session} do
+      script = ~S"""
+      { ls /nonexistent_dir_xyz 2>/dev/null; echo "group=$?"; }
+      f() { ls /nonexistent_dir_xyz 2>/dev/null; echo "function=$?"; }
+      f
+      for i in 1; do ls /nonexistent_dir_xyz 2>/dev/null; echo "for=$?"; done
+      """
+
+      assert Bash.stdout(Bash.run(script, session)) =~
+               ~r/^group=[1-9]\d*\nfunction=[1-9]\d*\nfor=[1-9]\d*\n$/
+    end
   end
 
   describe "parse and validate" do

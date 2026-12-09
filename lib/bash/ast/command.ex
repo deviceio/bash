@@ -39,6 +39,7 @@ defmodule Bash.AST.Command do
   alias Bash.CommandPort
   alias Bash.CommandResult
   alias Bash.Filesystem
+  alias Bash.Parser
   alias Bash.Sink
   alias Bash.Telemetry
   alias Bash.Variable
@@ -67,11 +68,61 @@ defmodule Bash.AST.Command do
     state_updates: %{}
   ]
 
-  def execute(
-        %__MODULE__{name: name, args: args, redirects: redirects} = ast,
-        stdin,
-        session_state
-      ) do
+  def execute(%__MODULE__{} = ast, stdin, session_state) do
+    case expandable_alias(ast, session_state) do
+      {name, value} -> execute_alias(ast, name, value, stdin, session_state)
+      nil -> execute_simple_command(ast, stdin, session_state)
+    end
+  end
+
+  # Bash expands aliases as it reads each line, but scripts here are parsed before
+  # `alias` and `shopt` run, so the unquoted command word is expanded when the
+  # command runs: the alias text replaces it and the result is parsed again.
+  defp expandable_alias(
+         %__MODULE__{name: %AST.Word{parts: [literal: name], quoted: :none}},
+         %{options: %{shopt_expand_aliases: true}} = session_state
+       ) do
+    expanding = Map.get(session_state, :expanding_aliases, [])
+
+    case Map.fetch(Map.get(session_state, :aliases, %{}), name) do
+      {:ok, value} -> if name in expanding, do: nil, else: {name, value}
+      :error -> nil
+    end
+  end
+
+  defp expandable_alias(_ast, _session_state), do: nil
+
+  @doc false
+  def alias?(ast, session_state), do: expandable_alias(ast, session_state) != nil
+
+  defp execute_alias(ast, name, value, stdin, session_state) do
+    env = Enum.map(ast.env_assignments || [], fn {var, val} -> "#{var}=#{val}" end)
+    rest = Enum.map(ast.args ++ (ast.redirects || []), &Kernel.to_string/1)
+    source = Enum.join(env ++ [value | rest], " ")
+
+    case Parser.parse(source) do
+      {:ok, %{statements: statements}} ->
+        expanding = [name | Map.get(session_state, :expanding_aliases, [])]
+        alias_state = Map.put(session_state, :expanding_aliases, expanding)
+        {alias_state, stdin_cleanup} = Helpers.setup_stdin_device(stdin, alias_state)
+
+        try do
+          Helpers.execute_body(statements, alias_state, %{})
+        after
+          stdin_cleanup.()
+        end
+
+      {:error, message, _line, _column} ->
+        Sink.write_stderr(session_state, "bash: #{name}: syntax error: #{message}\n")
+        {:error, %CommandResult{command: name, exit_code: 2, error: :syntax_error}}
+    end
+  end
+
+  defp execute_simple_command(
+         %__MODULE__{name: name, args: args, redirects: redirects} = ast,
+         stdin,
+         session_state
+       ) do
     try do
       do_execute(ast, name, args, redirects, stdin, session_state)
     rescue
@@ -943,21 +994,24 @@ defmodule Bash.AST.Command do
          _command_name,
          args,
          session_state,
-         _stdin,
+         stdin,
          _redirects,
          meta,
          pre_prefix_vars
        ) do
     caller_line = if meta, do: meta.line, else: 0
 
-    Function.call(func, args, session_state,
-      caller_line: caller_line,
-      pre_prefix_vars: pre_prefix_vars
-    )
+    with_definition_redirects(func.redirects, stdin, session_state, fn stdin, call_state ->
+      Function.call(func, args, call_state,
+        caller_line: caller_line,
+        pre_prefix_vars: pre_prefix_vars,
+        stdin: stdin
+      )
+    end)
   end
 
   defp dispatch(:interop, {mod, fun}, _name, args, state, stdin, _redirects, _meta, _ppv) do
-    call_elixir_function(mod, fun, args, stdin, state)
+    call_elixir_function(mod, fun, args, stdin || stdin_device_stream(state), state)
   end
 
   defp dispatch(:builtin, module, _cmd_name, args, session_state, stdin, _redirects, _meta, _ppv) do
@@ -965,8 +1019,80 @@ defmodule Bash.AST.Command do
   end
 
   defp dispatch(:external, _payload, cmd_name, args, session_state, stdin, redirects, _meta, _ppv) do
-    execute_external_command(cmd_name, args, session_state, stdin, redirects)
+    stdin = stdin || drain_external_stdin(session_state)
+
+    cmd_name
+    |> execute_external_command(args, session_state, stdin, redirects)
+    |> external_exit_status(cmd_name, session_state)
   end
+
+  # A command that runs and exits non-zero, or isn't found, sets a status like
+  # any other command; it doesn't end the function or group it's in
+  defp external_exit_status({:error, %CommandResult{error: error} = result}, name, state)
+       when error in [:command_failed, :command_not_found] do
+    if error == :command_not_found do
+      Sink.write_stderr(state, "bash: #{name}: command not found\n")
+    end
+
+    {:ok, result}
+  end
+
+  defp external_exit_status({:error, %CommandResult{} = result, updates}, name, state) do
+    case external_exit_status({:error, result}, name, state) do
+      {:ok, result} -> {:ok, result, updates}
+      error -> Tuple.insert_at(error, 2, updates)
+    end
+  end
+
+  defp external_exit_status(result, _name, _state), do: result
+
+  # Redirects written on a function definition (`f() { ...; } > out`) are
+  # applied each time the function runs, after the ones on the call
+  defp with_definition_redirects(redirects, stdin, session_state, call)
+       when redirects in [nil, []] do
+    call.(stdin, session_state)
+  end
+
+  defp with_definition_redirects(redirects, stdin, session_state, call) do
+    {redirect_state, cleanup, redirect_error} =
+      setup_output_redirect_sinks(redirects, session_state)
+
+    if redirect_error do
+      Sink.write_stderr(session_state, redirect_error)
+      {:error, %CommandResult{exit_code: 1, error: :redirect_error}}
+    else
+      try do
+        call.(process_input_redirects(redirects, redirect_state, stdin), redirect_state)
+      after
+        cleanup.()
+      end
+    end
+  end
+
+  defp stdin_device_stream(%{stdin_device: device}) when is_pid(device) do
+    Stream.resource(
+      fn -> device end,
+      fn device ->
+        case IO.binread(device, :line) do
+          data when is_binary(data) -> {[data], device}
+          _eof_or_error -> {:halt, device}
+        end
+      end,
+      fn _device -> :ok end
+    )
+  end
+
+  defp stdin_device_stream(_session_state), do: nil
+
+  defp drain_external_stdin(%{stdin_device: device, external_stdin_device: device})
+       when is_pid(device) do
+    case IO.binread(device, :eof) do
+      data when is_binary(data) -> data
+      _eof_or_error -> nil
+    end
+  end
+
+  defp drain_external_stdin(_session_state), do: nil
 
   defp check_command_policy(command_name, category, session_state) do
     case CommandPolicy.check_command(
