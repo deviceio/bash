@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Add `namespace: nil` to `use Bash.Interop`. Each `defbash` function is then called by its bare name, like `jq` instead of `myapp.jq`. Shell functions still take precedence, and `Bash.Session.load_api/2` raises if a bare name is a builtin or another loaded module already defines it.
+
 ## 0.6.0 (2026-10-13)
 
 - BREAKING - `Bash.Session.execute_async/3` now returns `{:ok, exec_ref}` instead of `:ok`. Pass the `Bash.Session.ExecRef` to `Bash.Session.await/2` to get the result. Only one foreground execution runs per session at a time; additional calls queue behind it and share state like sequential chunks of one script.

@@ -26,6 +26,7 @@ defmodule Bash.AST.Pipeline do
   alias Bash.CommandPolicy
   alias Bash.CommandPort
   alias Bash.Executor
+  alias Bash.Interop
   alias Bash.OutputCollector
   alias Bash.Sink
   alias Bash.Variable
@@ -555,13 +556,7 @@ defmodule Bash.AST.Pipeline do
   end
 
   defp has_elixir_interop?(command_name, session_state) do
-    case String.split(command_name, ".", parts: 2) do
-      [namespace, _function_name] ->
-        Map.has_key?(Map.get(session_state, :elixir_modules, %{}), namespace)
-
-      _ ->
-        false
-    end
+    Interop.resolve(session_state, command_name) != :not_found
   end
 
   # =============================================================================
