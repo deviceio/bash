@@ -105,6 +105,30 @@ defmodule Bash.InteropTest do
     end
   end
 
+  defmodule BareAPI do
+    use Bash.Interop, namespace: nil
+
+    defbash greet(args, _state) do
+      {:ok, "hello #{Enum.join(args, " ")}\n"}
+    end
+
+    defbash shout(_args, _state) do
+      {:ok, Enum.map(Bash.stream(:stdin), &String.upcase/1)}
+    end
+  end
+
+  defmodule BuiltinNameAPI do
+    use Bash.Interop, namespace: nil
+
+    defbash(echo(_args, _state), do: :ok)
+  end
+
+  defmodule DuplicateBareAPI do
+    use Bash.Interop, namespace: nil
+
+    defbash(greet(_args, _state), do: :ok)
+  end
+
   describe "defbash macro" do
     test "generates __bash_namespace__/0" do
       assert TestAPI.__bash_namespace__() == "test"
@@ -290,6 +314,58 @@ defmodule Bash.InteropTest do
 
       assert IO.iodata_to_binary(Bash.OutputCollector.stderr(collector)) ==
                "intentional failure\n"
+    end
+  end
+
+  describe "namespace: nil" do
+    setup do
+      {:ok, session} = Session.new(apis: [BareAPI])
+      {:ok, session: session}
+    end
+
+    test "calls each function by its bare name", %{session: session} do
+      {:ok, result, _session} = Bash.run("greet world", session)
+
+      assert Bash.stdout(result) == "hello world\n"
+    end
+
+    test "runs bare functions inside pipelines", %{session: session} do
+      {:ok, result, _session} = Bash.run("echo hi | shout | shout", session)
+
+      assert Bash.stdout(result) == "HI\n"
+    end
+
+    test "lets shell functions take precedence", %{session: session} do
+      {:ok, result, _session} = Bash.run("greet() { echo shadowed; }; greet world", session)
+
+      assert Bash.stdout(result) == "shadowed\n"
+    end
+
+    test "names the bare function in the not-found error" do
+      assert {:exit, 127, stderr: "missing: function not found\n"} =
+               BareAPI.__bash_call__("missing", [], nil, %{})
+    end
+
+    test "loads the same module twice", %{session: session} do
+      state = session |> Session.get_state() |> Session.do_load_api(BareAPI)
+
+      assert state.interop_commands == %{"greet" => BareAPI, "shout" => BareAPI}
+    end
+
+    test "refuses a bare name that is a builtin", %{session: session} do
+      state = Session.get_state(session)
+
+      assert_raise ArgumentError, ~r/BuiltinNameAPI cannot define echo: it is a builtin/, fn ->
+        Session.do_load_api(state, BuiltinNameAPI)
+      end
+    end
+
+    test "refuses a bare name another module defines", %{session: session} do
+      state = Session.get_state(session)
+
+      assert_raise ArgumentError,
+                   ~r/DuplicateBareAPI cannot define greet: .*BareAPI already defines it/,
+                   fn -> Session.do_load_api(state, DuplicateBareAPI) end
     end
   end
 

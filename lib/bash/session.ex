@@ -51,6 +51,7 @@ defmodule Bash.Session do
   alias Bash.AST
   alias Bash.AST.Compound
   alias Bash.AST.Pipeline
+  alias Bash.Builtin
   alias Bash.CommandPolicy
   alias Bash.Filesystem
   alias Bash.CommandResult
@@ -92,6 +93,7 @@ defmodule Bash.Session do
     aliases: %{},
     functions: %{},
     elixir_modules: %{},
+    interop_commands: %{},
     jobs: %{},
     next_job_number: 1,
     current_job: nil,
@@ -159,6 +161,7 @@ defmodule Bash.Session do
           aliases: %{String.t() => String.t()},
           functions: %{String.t() => Function.t()},
           elixir_modules: %{String.t() => module()},
+          interop_commands: %{String.t() => module()},
           command_policy: CommandPolicy.t(),
           in_function: boolean(),
           in_loop: boolean(),
@@ -697,9 +700,12 @@ defmodule Bash.Session do
   @doc """
   Load an Elixir API module into a session.
 
-  The module must `use Bash.Interop` and define a namespace.
-  Once loaded, functions defined with `defbash` become callable from
-  bash scripts as `namespace.function_name`.
+  The module must `use Bash.Interop`. Once loaded, functions defined with
+  `defbash` become callable from bash scripts as `namespace.function_name`,
+  or by their bare name when the module's namespace is `nil`.
+
+  Raises `ArgumentError` when a bare name is a builtin, or when another loaded
+  module already defines it.
 
   ## Examples
 
@@ -732,9 +738,34 @@ defmodule Bash.Session do
             "#{inspect(module)} does not use Bash.Interop"
     end
 
-    namespace = module.__bash_namespace__()
-    elixir_modules = Map.put(state.elixir_modules, namespace, module)
-    %{state | elixir_modules: elixir_modules}
+    register_api(state, module.__bash_namespace__(), module)
+  end
+
+  defp register_api(state, nil = _namespace, module) do
+    interop_commands =
+      Enum.reduce(module.__bash_functions__(), state.interop_commands, fn name, commands ->
+        put_interop_command(commands, name, module)
+      end)
+
+    %{state | interop_commands: interop_commands}
+  end
+
+  defp register_api(state, namespace, module) do
+    %{state | elixir_modules: Map.put(state.elixir_modules, namespace, module)}
+  end
+
+  defp put_interop_command(commands, name, module) do
+    cond do
+      Builtin.implemented?(name) ->
+        raise ArgumentError, "#{inspect(module)} cannot define #{name}: it is a builtin"
+
+      Map.get(commands, name, module) != module ->
+        raise ArgumentError,
+              "#{inspect(module)} cannot define #{name}: #{inspect(commands[name])} already defines it"
+
+      true ->
+        Map.put(commands, name, module)
+    end
   end
 
   @doc """

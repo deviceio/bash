@@ -38,6 +38,7 @@ defmodule Bash.AST.Command do
   alias Bash.CommandPolicy
   alias Bash.CommandPort
   alias Bash.CommandResult
+  alias Bash.Interop
   alias Bash.Filesystem
   alias Bash.Sink
   alias Bash.Telemetry
@@ -924,7 +925,7 @@ defmodule Bash.AST.Command do
   end
 
   defp resolve_as_interop(command_name, session_state) do
-    case resolve_elixir_function(command_name, session_state) do
+    case Interop.resolve(session_state, command_name) do
       {:ok, module, function_name} -> {:interop, {module, function_name}}
       :not_found -> nil
     end
@@ -989,26 +990,11 @@ defmodule Bash.AST.Command do
     end
   end
 
-  defp resolve_elixir_function(command_name, session_state) do
-    case String.split(command_name, ".", parts: 2) do
-      [namespace, function_name] ->
-        session_state.elixir_modules
-        |> Map.get(namespace)
-        |> case do
-          nil -> :not_found
-          module -> {:ok, module, function_name}
-        end
-
-      _ ->
-        :not_found
-    end
-  end
-
   defp call_elixir_function(module, function_name, args, stdin, session_state) do
     alias Bash.Interop.Result
 
     stdin_stream = normalize_stdin_stream(stdin)
-    command_name = "#{module.__bash_namespace__()}.#{function_name}"
+    command_name = Interop.command_name(module.__bash_namespace__(), function_name)
     raw_result = module.__bash_call__(function_name, args, stdin_stream, session_state)
 
     {interop_result, state_updates} = unwrap_interop_result(raw_result)
