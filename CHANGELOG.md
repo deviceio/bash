@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix unknown commands printing nothing. They now print `bash: NAME: command not found` to stderr, as well as exiting 127.
 - Fix redirects on a function definition, like `f() { cat; } <<EOF` or `f() { ...; } > out`, being dropped. They now apply each time the function runs.
 - Fix a crash in C-style `for` loops after an assignment with an arithmetic side effect, like `x=$(( y=42 ))`.
+- Fix `command`, `exec`, `coproc` and `&` running a host program instead of the interop function with the same name. A command policy that allowed the name, like `{:allow, ["jq"]}`, also let the host program run. `command`, `exec` and `coproc` now run the interop function. `&` prints an error, because Elixir functions can't run as background jobs.
+- Fix `coproc` failing when another session in the same VM already had one running.
 
 ## 0.6.0 (2026-10-13)
 

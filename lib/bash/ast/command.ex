@@ -41,6 +41,7 @@ defmodule Bash.AST.Command do
   alias Bash.Interop
   alias Bash.Filesystem
   alias Bash.Parser
+  alias Bash.Pipe
   alias Bash.Sink
   alias Bash.Telemetry
   alias Bash.Variable
@@ -960,6 +961,19 @@ defmodule Bash.AST.Command do
     end
   end
 
+  @doc false
+  # For builtins that launch a command themselves. They must try this before the
+  # host's PATH, or a host program with the same name runs instead.
+  def execute_interop(command_name, args, stdin, session_state) do
+    with {:interop, payload} <- resolve_as_interop(command_name, session_state),
+         :ok <- check_command_policy(command_name, :interop, session_state) do
+      dispatch(:interop, payload, command_name, args, session_state, stdin, nil, nil, nil)
+    else
+      nil -> :not_interop
+      error -> error
+    end
+  end
+
   defp resolve_command(command_name, session_state) do
     with nil <- resolve_as_function(command_name, session_state),
          nil <- resolve_as_interop(command_name, session_state),
@@ -1158,6 +1172,16 @@ defmodule Bash.AST.Command do
   defp normalize_stdin_stream(nil), do: nil
   defp normalize_stdin_stream(""), do: nil
   defp normalize_stdin_stream(binary) when is_binary(binary), do: [binary]
+
+  defp normalize_stdin_stream(%Pipe{} = pipe) do
+    Stream.unfold(pipe, fn pipe ->
+      case Pipe.read_line(pipe) do
+        {:ok, data} -> {data, pipe}
+        :eof -> nil
+      end
+    end)
+  end
+
   defp normalize_stdin_stream(stream), do: stream
 
   defp execute_external_command(command_name, args, session_state, stdin, redirects) do

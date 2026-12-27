@@ -17,6 +17,7 @@ defmodule Bash.Builtin.Command do
   """
   use Bash.Builtin
 
+  alias Bash.AST
   alias Bash.Builtin
   alias Bash.CommandPolicy
   alias Bash.CommandPort
@@ -216,7 +217,14 @@ defmodule Bash.Builtin.Command do
   end
 
   # Run a command, bypassing function lookup
-  defp run_command([command_name | args], state, opts) do
+  defp run_command([command_name | args] = command, state, opts) do
+    with :not_interop <-
+           AST.Command.execute_interop(command_name, args, Map.get(state, :stdin), state) do
+      run_builtin_or_external(command, state, opts)
+    end
+  end
+
+  defp run_builtin_or_external([command_name | args], state, opts) do
     # When running a command with `command`, we bypass function lookup
     # but still check for builtins and external commands
 
