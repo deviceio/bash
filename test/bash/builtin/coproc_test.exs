@@ -136,6 +136,19 @@ defmodule Bash.Builtin.CoprocTest do
     end
   end
 
+  describe "coprocs in several sessions" do
+    test "each session runs its own coproc", %{session: session} do
+      {:ok, other_session} = Bash.Session.new()
+
+      for session <- [session, other_session] do
+        result = run_script(session, "coproc cat")
+
+        assert get_stderr(result) == ""
+        assert %{"COPROC" => _} = Bash.Session.get_state(session).variables
+      end
+    end
+  end
+
   describe "coproc I/O integration" do
     test "multi-round conversation proves streaming through OS pipes", %{session: session} do
       # Use bash read loop as coproc — cat fully buffers when stdout is a pipe.

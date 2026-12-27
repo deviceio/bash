@@ -324,6 +324,9 @@ and Elixir interop calls always work regardless of policy.
 )
 ```
 
+To allow Elixir functions but not host programs with the same names, use the
+`:interop` category instead of listing the names: `{:allow, [:builtins, :interop]}`.
+
 Rules are evaluated in order — first match wins. See `Bash.CommandPolicy` for details.
 
 ### Virtual Filesystem

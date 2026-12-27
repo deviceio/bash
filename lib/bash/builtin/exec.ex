@@ -20,6 +20,7 @@ defmodule Bash.Builtin.Exec do
   """
   use Bash.Builtin
 
+  alias Bash.AST
   alias Bash.CommandPolicy
   alias Bash.CommandPort
   alias Bash.Variable
@@ -111,6 +112,16 @@ defmodule Bash.Builtin.Exec do
   end
 
   defp execute_command(command, args, opts, session_state) do
+    stdin = Map.get(session_state, :stdin)
+
+    case AST.Command.execute_interop(command, args, stdin, session_state) do
+      :not_interop -> execute_external(command, args, opts, session_state)
+      {:error, result} -> {:ok, result.exit_code}
+      result -> {:exec, elem(result, 1)}
+    end
+  end
+
+  defp execute_external(command, args, opts, session_state) do
     case CommandPolicy.check_command(session_state.command_policy, command, :external) do
       {:error, message} ->
         error(message)

@@ -65,15 +65,17 @@ defmodule Bash.Builtin.Coproc do
 
   require Logger
 
+  alias Bash.AST
   alias Bash.CommandPolicy
   alias Bash.CommandPort
   alias Bash.Executor
+  alias Bash.Interop
   alias Bash.Variable
 
   @doc false
   def start_link(opts \\ []) do
-    {name, opts} = opts |> Map.new() |> Map.pop(:name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
+    {server_opts, opts} = opts |> Map.new() |> Map.split([:name])
+    GenServer.start_link(__MODULE__, opts, Map.to_list(server_opts))
   end
 
   defbash execute(args, state) do
@@ -125,15 +127,30 @@ defmodule Bash.Builtin.Coproc do
 
   @doc false
   def start_external_coproc(name, command, cmd_args, session_state) do
-    case CommandPolicy.check_command(session_state.command_policy, command, :external) do
+    interop? = Interop.resolve(session_state, command) != :not_found
+    category = if interop?, do: :interop, else: :external
+
+    case CommandPolicy.check_command(session_state.command_policy, command, category) do
       {:error, message} ->
         Bash.Sink.write_stderr(session_state, message <> "\n")
         {:error, 1}
+
+      :ok when interop? ->
+        body = %AST.Command{
+          meta: %AST.Meta{},
+          name: quoted_word(command),
+          args: Enum.map(cmd_args, &quoted_word/1)
+        }
+
+        start_internal_coproc(name, body, session_state)
 
       :ok ->
         do_start_external_coproc(name, command, cmd_args, session_state)
     end
   end
+
+  # The words are already expanded, so quote them to stop them expanding again
+  defp quoted_word(text), do: %AST.Word{parts: [literal: text], quoted: :single}
 
   defp do_start_external_coproc(name, command, cmd_args, session_state) do
     child_spec = %{

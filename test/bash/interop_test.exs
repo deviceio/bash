@@ -129,6 +129,18 @@ defmodule Bash.InteropTest do
     defbash(greet(_args, _state), do: :ok)
   end
 
+  defmodule HostNameAPI do
+    use Bash.Interop, namespace: nil
+
+    defbash uname(args, _state) do
+      {:ok, "elixir #{Enum.join(args, " ")}\n"}
+    end
+
+    defbash tr(_args, _state) do
+      {:ok, Stream.map(Bash.stream(:stdin), &String.upcase/1)}
+    end
+  end
+
   describe "defbash macro" do
     test "generates __bash_namespace__/0" do
       assert TestAPI.__bash_namespace__() == "test"
@@ -366,6 +378,98 @@ defmodule Bash.InteropTest do
       assert_raise ArgumentError,
                    ~r/DuplicateBareAPI cannot define greet: .*BareAPI already defines it/,
                    fn -> Session.do_load_api(state, DuplicateBareAPI) end
+    end
+  end
+
+  describe "interop functions named after a host program" do
+    setup do
+      {:ok, session} =
+        Session.new(
+          apis: [HostNameAPI, TestAPI],
+          command_policy: [commands: [{:allow, [:builtins, "uname", "tr", "test.echo"]}]]
+        )
+
+      {:ok, session: session}
+    end
+
+    test "command runs the function", %{session: session} do
+      {:ok, result, _session} = Bash.run("command uname -a", session)
+
+      assert Bash.stdout(result) == "elixir -a\n"
+    end
+
+    test "command runs a namespaced function", %{session: session} do
+      {:ok, result, _session} = Bash.run("command test.echo hi", session)
+
+      assert Bash.stdout(result) == "hi\n"
+    end
+
+    test "command passes stdin to the function", %{session: session} do
+      {:ok, result, _session} = Bash.run("command tr <<< hi", session)
+
+      assert Bash.stdout(result) == "HI\n"
+    end
+
+    test "exec runs the function and ends the script", %{session: session} do
+      {:exec, result, _session} = Bash.run("exec uname -a; echo after", session)
+
+      assert Bash.stdout(result) == "elixir -a\n"
+    end
+
+    test "coproc runs the function", %{session: session} do
+      script = ~S"""
+      coproc uname "a  b" '$HOME'
+      read -u ${COPROC[0]} line
+      echo "$line"
+      """
+
+      {:ok, result, _session} = Bash.run(script, session)
+
+      assert Bash.stdout(result) == "elixir a  b $HOME\n"
+    end
+
+    test "coproc streams stdin to the function", %{session: session} do
+      script = ~S"""
+      coproc tr
+      echo hello >&${COPROC[1]}
+      eval "exec ${COPROC[1]}>&-"
+      read -u ${COPROC[0]} line
+      echo "$line"
+      """
+
+      {:ok, result, _session} = Bash.run(script, session)
+
+      assert Bash.stdout(result) == "HELLO\n"
+    end
+
+    test "background jobs refuse the function", %{session: session} do
+      {_status, result, _session} = Bash.run("uname & wait", session)
+
+      assert Bash.stdout(result) == ""
+      assert Bash.stderr(result) =~ "bash: uname: Elixir functions can't run in the background"
+    end
+
+    test "background groups refuse the function without a policy" do
+      {:ok, session} = Session.new(apis: [HostNameAPI])
+      {_status, result, _session} = Bash.run("{ echo hi; uname; } & wait", session)
+
+      assert Bash.stdout(result) == ""
+      assert Bash.stderr(result) =~ "bash: uname: Elixir functions can't run in the background"
+    end
+
+    for script <- ["command uname", "exec uname", "coproc uname"] do
+      test "#{script} obeys a policy that blocks interop" do
+        {:ok, session} =
+          Session.new(
+            apis: [HostNameAPI],
+            command_policy: [commands: [{:disallow, [:interop]}, {:allow, :all}]]
+          )
+
+        {_status, result, _session} = Bash.run(unquote(script), session)
+
+        assert Bash.stdout(result) == ""
+        assert Bash.stderr(result) =~ "bash: uname: command not allowed"
+      end
     end
   end
 

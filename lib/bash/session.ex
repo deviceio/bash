@@ -54,6 +54,7 @@ defmodule Bash.Session do
   alias Bash.Builtin
   alias Bash.CommandPolicy
   alias Bash.Filesystem
+  alias Bash.Interop
   alias Bash.CommandResult
   alias Bash.Executor
   alias Bash.Script
@@ -2365,6 +2366,28 @@ defmodule Bash.Session do
     %{state | variables: Map.put(state.variables, "PIPESTATUS", pipestatus_var)}
   end
 
+  # Background jobs are OS processes, so they can't run Elixir functions. Refuse
+  # them, or the host program with the same name would run instead.
+  defp check_background_command(command, foreground_ast, state) do
+    foreground_ast
+    |> background_command_names(command)
+    |> Enum.find(&(Interop.resolve(state, &1) != :not_found))
+    |> case do
+      nil -> CommandPolicy.check_command(state.command_policy, command, :external)
+      name -> {:error, "bash: #{name}: Elixir functions can't run in the background"}
+    end
+  end
+
+  # A compound runs as text in the host's bash, so look at every command in it
+  defp background_command_names(%Compound{} = compound, _command) do
+    AST.reduce(compound, [], fn
+      %AST.Command{name: %AST.Word{parts: [literal: name]}}, names -> [name | names]
+      _node, names -> names
+    end)
+  end
+
+  defp background_command_names(_ast, command), do: [command]
+
   defp do_start_background_job(foreground_ast, state) do
     {command, args, command_string} =
       case foreground_ast do
@@ -2377,7 +2400,7 @@ defmodule Bash.Session do
           {cmd, cmd_args, build_command_string(foreground_ast)}
       end
 
-    case CommandPolicy.check_command(state.command_policy, command, :external) do
+    case check_background_command(command, foreground_ast, state) do
       {:error, message} ->
         if state.stderr_sink, do: state.stderr_sink.({:stderr, message <> "\n"})
 
@@ -2483,7 +2506,7 @@ defmodule Bash.Session do
           {cmd, cmd_args, build_command_string(foreground_ast)}
       end
 
-    case CommandPolicy.check_command(current_session_state.command_policy, command, :external) do
+    case check_background_command(command, foreground_ast, current_session_state) do
       {:error, message} ->
         if current_session_state.stderr_sink do
           current_session_state.stderr_sink.({:stderr, message <> "\n"})

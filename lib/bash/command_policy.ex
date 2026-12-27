@@ -55,6 +55,11 @@ defmodule Bash.CommandPolicy do
 
   If no rule matches, the command is **denied**.
 
+  A string or `Regex` matches a command in any category. Allowing `"jq"` for an
+  interop function also allows a host program called `jq` when the function isn't
+  loaded, or when a script calls it by path, like `/usr/bin/jq`. To allow only the
+  interop function, use `:interop` or a `fun/2` that checks the category.
+
   ## Common Recipes
 
   The table below shows how to set up policies for common scenarios. Categories
