@@ -143,12 +143,19 @@ defmodule Bash.AST.ArrayAssignment do
 
         _ ->
           # Indexed array: elements are words
+          values =
+            case Helpers.expand_word_list(elements, session_state) do
+              {values, _updates} ->
+                values
+
+              :brace_expansion_error ->
+                Enum.map(elements, &Helpers.word_to_string(&1, session_state))
+            end
+
           entries =
-            elements
+            values
             |> Enum.with_index()
-            |> Map.new(fn {word, idx} ->
-              {idx, Helpers.word_to_string(word, session_state)}
-            end)
+            |> Map.new(fn {value, idx} -> {idx, value} end)
 
           {entries, false}
       end

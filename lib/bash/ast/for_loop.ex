@@ -35,6 +35,7 @@ defmodule Bash.AST.ForLoop do
   alias Bash.AST
   alias Bash.AST.Helpers
   alias Bash.Executor
+  alias Bash.Script
   alias Bash.Statement
   alias Bash.Telemetry
   alias Bash.Variable
@@ -90,32 +91,18 @@ defmodule Bash.AST.ForLoop do
       when not is_nil(init) do
     started_at = DateTime.utc_now()
 
-    {final_result, final_env_updates, iteration_count} =
+    {final_result, final_updates, iteration_count} =
       Telemetry.for_loop_span("c-style", 0, fn ->
         current_depth = Map.get(session_state, :loop_depth, 0)
         loop_session = Map.put(session_state, :loop_depth, current_depth + 1)
 
         executable_body = Helpers.executable_statements(body)
 
-        baseline_env = build_arith_env(loop_session, %{})
-
-        {result, env_updates, iter_count} =
-          execute_c_style_for(init, condition, update, executable_body, loop_session, %{}, 0)
-
-        # Only return variables that actually changed from baseline
-        # Ensure all values are strings (some may be Variable structs from body execution)
-        string_env =
-          Map.new(env_updates, fn
-            {k, %Variable{} = v} -> {k, Variable.get(v, nil) || ""}
-            {k, v} when is_binary(v) -> {k, v}
-            {k, v} -> {k, to_string(v)}
-          end)
-
-        changed_env =
-          Map.filter(string_env, fn {k, v} -> Map.get(baseline_env, k) != v end)
+        {result, updates, iter_count} =
+          execute_c_style_for(init, condition, update, executable_body, loop_session)
 
         exit_code = for_loop_exit_code(result)
-        {{result, changed_env, iter_count}, %{iteration_count: iter_count, exit_code: exit_code}}
+        {{result, updates, iter_count}, %{iteration_count: iter_count, exit_code: exit_code}}
       end)
 
     completed_at = DateTime.utc_now()
@@ -125,9 +112,7 @@ defmodule Bash.AST.ForLoop do
     executed_ast = %{
       ast
       | exit_code: exit_code,
-        state_updates: %{
-          variables: Map.new(final_env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-        },
+        state_updates: final_updates,
         iteration_count: iteration_count,
         meta: AST.Meta.mark_evaluated(ast.meta, started_at, completed_at)
     }
@@ -143,8 +128,7 @@ defmodule Bash.AST.ForLoop do
         {:continue, result, levels}
 
       _ ->
-        {:ok, executed_ast,
-         %{variables: Map.new(final_env_updates, fn {k, v} -> {k, Variable.new(v)} end)}}
+        {:ok, executed_ast, final_updates}
     end
   end
 
@@ -166,7 +150,7 @@ defmodule Bash.AST.ForLoop do
 
     item_count = length(expanded_items)
 
-    {final_result, final_env_updates, iteration_count} =
+    {final_result, final_updates, iteration_count} =
       Telemetry.for_loop_span(var_name, item_count, fn ->
         # Increment loop depth for break/continue validation
         current_depth = Map.get(session_state, :loop_depth, 0)
@@ -176,11 +160,11 @@ defmodule Bash.AST.ForLoop do
         executable_body = Helpers.executable_statements(body)
 
         # Execute the loop body for each item
-        {result, env_updates, iter_count} =
+        {result, updates, iter_count} =
           execute_for_loop(expanded_items, var_name, executable_body, loop_session, %{}, 0)
 
         exit_code = for_loop_exit_code(result)
-        {{result, env_updates, iter_count}, %{iteration_count: iter_count, exit_code: exit_code}}
+        {{result, updates, iter_count}, %{iteration_count: iter_count, exit_code: exit_code}}
       end)
 
     completed_at = DateTime.utc_now()
@@ -191,9 +175,7 @@ defmodule Bash.AST.ForLoop do
     executed_ast = %{
       ast
       | exit_code: exit_code,
-        state_updates: %{
-          variables: Map.new(final_env_updates, fn {k, v} -> {k, Variable.new(v)} end)
-        },
+        state_updates: final_updates,
         iteration_count: iteration_count,
         meta: AST.Meta.mark_evaluated(ast.meta, started_at, completed_at)
     }
@@ -212,8 +194,7 @@ defmodule Bash.AST.ForLoop do
         {:continue, result, levels}
 
       _ ->
-        {:ok, executed_ast,
-         %{variables: Map.new(final_env_updates, fn {k, v} -> {k, Variable.new(v)} end)}}
+        {:ok, executed_ast, final_updates}
     end
   end
 
@@ -223,53 +204,44 @@ defmodule Bash.AST.ForLoop do
   defp for_loop_exit_code({:return, _}), do: 0
   defp for_loop_exit_code(_), do: 1
 
-  defp execute_for_loop(items, var_name, body, session_state, env_acc, count, last_exit \\ 0)
+  defp execute_for_loop(items, var_name, body, session_state, updates, count, last_exit \\ 0)
 
-  defp execute_for_loop([], _var_name, _body, _session, env_acc, count, last_exit) do
+  defp execute_for_loop([], _var_name, _body, _session, updates, count, last_exit) do
     # No more items - loop completed normally with last body exit code
-    {{:ok, %{exit_code: last_exit}}, env_acc, count}
+    {{:ok, %{exit_code: last_exit}}, updates, count}
   end
 
-  defp execute_for_loop([item | rest], var_name, body, session_state, env_acc, count, _last_exit) do
+  defp execute_for_loop([item | rest], var_name, body, session_state, updates, count, _last_exit) do
     Executor.check_cancel(session_state)
-    # Set the loop variable in the session state with accumulated updates
-    new_variables =
-      Map.merge(
-        session_state.variables,
-        Map.new(Map.put(env_acc, var_name, item), fn {k, v} -> {k, Variable.new(v)} end)
-      )
 
-    updated_session = %{session_state | variables: new_variables}
+    updates =
+      Script.merge_state_updates(updates, %{variables: %{var_name => Variable.new(item)}})
+
+    body_session = Script.apply_updates_to_session(session_state, updates)
 
     # Execute body and handle control flow
-    case execute_loop_body(body, updated_session, %{}) do
-      {:ok, result, body_env_updates} ->
+    case Helpers.execute_loop_body(body, body_session, %{}) do
+      {:ok, result, body_updates} ->
         # Normal completion - continue to next iteration
-        merged_env =
-          env_acc
-          |> Map.put(var_name, item)
-          |> Map.merge(body_env_updates)
+        updates = Script.merge_state_updates(updates, body_updates)
 
         execute_for_loop(
           rest,
           var_name,
           body,
           session_state,
-          merged_env,
+          updates,
           count + 1,
           result.exit_code || 0
         )
 
-      {:continue, result, levels, body_env_updates} ->
+      {:continue, result, levels, body_updates} ->
         # Continue: skip rest of body, go to next iteration
-        merged_env =
-          env_acc
-          |> Map.put(var_name, item)
-          |> Map.merge(body_env_updates)
+        updates = Script.merge_state_updates(updates, body_updates)
 
         if levels > 1 do
           # Propagate continue to outer loop
-          {{:continue, result, levels - 1}, merged_env, count + 1}
+          {{:continue, result, levels - 1}, updates, count + 1}
         else
           # Continue this loop
           execute_for_loop(
@@ -277,145 +249,41 @@ defmodule Bash.AST.ForLoop do
             var_name,
             body,
             session_state,
-            merged_env,
+            updates,
             count + 1,
             result.exit_code || 0
           )
         end
 
-      {:break, result, levels, body_env_updates} ->
+      {:break, result, levels, body_updates} ->
         # Break: exit this loop
-        merged_env =
-          env_acc
-          |> Map.put(var_name, item)
-          |> Map.merge(body_env_updates)
+        updates = Script.merge_state_updates(updates, body_updates)
 
         if levels > 1 do
           # Propagate break to outer loop
-          {{:break, result, levels - 1}, merged_env, count + 1}
+          {{:break, result, levels - 1}, updates, count + 1}
         else
           # Break out of this loop
-          {{:ok, result}, merged_env, count + 1}
+          {{:ok, result}, updates, count + 1}
         end
 
       {:return, result} ->
-        merged_env = Map.put(env_acc, var_name, item)
-        {{:return, result}, merged_env, count + 1}
+        {{:return, result}, updates, count + 1}
 
-      {:exit, result, body_env_updates} ->
-        merged_env =
-          env_acc
-          |> Map.put(var_name, item)
-          |> Map.merge(body_env_updates)
-
-        {{:exit, result}, merged_env, count + 1}
+      {:exit, result, body_updates} ->
+        {{:exit, result}, Script.merge_state_updates(updates, body_updates), count + 1}
 
       {:error, result} ->
         # Error in body - continue but track error
-        merged_env = Map.put(env_acc, var_name, item)
-
         execute_for_loop(
           rest,
           var_name,
           body,
           session_state,
-          merged_env,
+          updates,
           count + 1,
           result.exit_code || 1
         )
-    end
-  end
-
-  defp execute_loop_body(stmts, session_state, env_acc, last_exit \\ 0)
-
-  defp execute_loop_body([], _session, env_acc, last_exit) do
-    {:ok, %{exit_code: last_exit}, env_acc}
-  end
-
-  defp execute_loop_body([stmt | rest], session_state, env_acc, _last_exit) do
-    env_as_vars = Map.new(env_acc, fn {k, v} -> {k, Variable.new(v)} end)
-
-    # Don't overwrite array variables with their flattened scalar from env_acc
-    safe_env_vars =
-      Map.reject(env_as_vars, fn {k, _v} ->
-        match?(
-          %Variable{attributes: %{array_type: type}} when type in [:indexed, :associative],
-          Map.get(session_state.variables, k)
-        )
-      end)
-
-    stmt_new_variables =
-      session_state.variables
-      |> Map.merge(safe_env_vars)
-
-    stmt_session = %{session_state | variables: stmt_new_variables}
-
-    case Executor.execute(stmt, stmt_session, nil) do
-      {:ok, result, updates} ->
-        var_updates = Map.get(updates, :variables, %{})
-        new_session = %{session_state | variables: Map.merge(stmt_new_variables, var_updates)}
-
-        new_options =
-          if Map.has_key?(updates, :options), do: updates.options, else: session_state.options
-
-        new_session = %{new_session | options: new_options}
-
-        var_as_env =
-          Map.new(var_updates, fn {k, v} ->
-            val = Variable.get(v, nil)
-            {k, if(is_binary(val), do: val, else: "")}
-          end)
-
-        new_env = Map.merge(env_acc, var_as_env)
-
-        if Helpers.errexit_should_halt?(result, new_options, stmt_session, stmt) do
-          {:exit, %{exit_code: result.exit_code}, new_env}
-        else
-          execute_loop_body(rest, new_session, new_env, result.exit_code || 0)
-        end
-
-      {:ok, result} ->
-        if Helpers.errexit_should_halt?(result, session_state.options, stmt_session, stmt) do
-          {:exit, %{exit_code: result.exit_code}, env_acc}
-        else
-          execute_loop_body(rest, session_state, env_acc, result.exit_code || 0)
-        end
-
-      {:break, result, levels} ->
-        merged_env = merge_state_updates_to_env(env_acc, result)
-        {:break, %{exit_code: result.exit_code}, levels, merged_env}
-
-      {:continue, result, levels} ->
-        merged_env = merge_state_updates_to_env(env_acc, result)
-        {:continue, %{exit_code: result.exit_code}, levels, merged_env}
-
-      {:return, result} ->
-        {:return, result}
-
-      {:exit, result} ->
-        {:exit, %{exit_code: result.exit_code}, env_acc}
-
-      {:exit, result, _updates} ->
-        {:exit, %{exit_code: result.exit_code}, env_acc}
-
-      {:error, result} ->
-        {:error, result}
-    end
-  end
-
-  defp merge_state_updates_to_env(env_acc, result) do
-    case Map.get(result, :state_updates) do
-      %{variables: vars} when is_map(vars) ->
-        var_values =
-          Map.new(vars, fn {k, v} ->
-            val = Variable.get(v, nil)
-            {k, if(is_binary(val), do: val, else: "")}
-          end)
-
-        Map.merge(env_acc, var_values)
-
-      _ ->
-        env_acc
     end
   end
 
@@ -427,135 +295,105 @@ defmodule Bash.AST.ForLoop do
   end
 
   defp expand_for_loop_items(items, session_state) do
-    Enum.flat_map(items, fn item ->
-      expanded = Helpers.word_to_string(item, session_state)
+    case Helpers.expand_word_list(items, session_state) do
+      {words, _updates} ->
+        words
 
-      String.split(expanded, ~r/\s+/, trim: true)
-    end)
+      :brace_expansion_error ->
+        Enum.flat_map(items, fn item ->
+          item |> Helpers.word_to_string(session_state) |> String.split(~r/\s+/, trim: true)
+        end)
+    end
   end
 
   # C-style for loop execution
   alias Bash.Parser.Arithmetic, as: ArithParser
   alias Bash.AST.Arithmetic, as: Arith
 
-  defp execute_c_style_for(init, condition, update, body, session_state, env_acc, count) do
-    # Build arithmetic env from session variables
-    arith_env = build_arith_env(session_state, env_acc)
-
+  defp execute_c_style_for(init, condition, update, body, session_state) do
     # Execute init expression if not empty (e.g., "i=0")
-    arith_env = eval_arith_expr(init, arith_env, session_state)
-
-    # Start the loop
-    c_style_loop(condition, update, body, session_state, arith_env, env_acc, count)
+    updates = eval_arith_updates(init, %{}, session_state)
+    c_style_loop(condition, update, body, session_state, updates, 0)
   end
 
-  defp c_style_loop(condition, update, body, session_state, arith_env, env_acc, count) do
+  defp c_style_loop(condition, update, body, session_state, updates, count) do
+    iteration_session = Script.apply_updates_to_session(session_state, updates)
+
     # Evaluate condition (e.g., "i<3") - empty condition is always true
-    cond_result = eval_arith_condition(condition, arith_env, session_state)
+    arith_env = build_arith_env(iteration_session)
+    cond_result = eval_arith_condition(condition, arith_env, iteration_session)
 
     if cond_result == 0 do
       # Condition is false - exit loop
-      {{:ok, nil}, merge_arith_env(env_acc, arith_env), count}
+      {{:ok, nil}, updates, count}
     else
-      # Condition is true - execute body
-      # Only merge arithmetic-modified variables and body env updates into session,
-      # not the full build_arith_env baseline which flattens arrays to scalars
-      merged_env = merge_arith_env(env_acc, arith_env)
-      env_vars = Map.new(merged_env, fn {k, v} -> {k, Variable.new(v)} end)
+      case Helpers.execute_loop_body(body, iteration_session, %{}) do
+        {:ok, _result, body_updates} ->
+          # Body completed - execute update (e.g., "i++") and continue
+          updates = Script.merge_state_updates(updates, body_updates)
+          updates = eval_arith_updates(update, updates, session_state)
+          c_style_loop(condition, update, body, session_state, updates, count + 1)
 
-      new_variables =
-        Enum.reduce(env_vars, session_state.variables, fn {k, v}, acc ->
-          case Map.get(acc, k) do
-            %Variable{attributes: %{array_type: type}} when type in [:indexed, :associative] ->
-              # Don't overwrite arrays with their flattened scalar
-              acc
+        {:continue, _result, levels, body_updates} ->
+          updates = Script.merge_state_updates(updates, body_updates)
 
-            _ ->
-              Map.put(acc, k, v)
-          end
-        end)
-
-      updated_session = %{session_state | variables: new_variables}
-
-      case execute_loop_body(body, updated_session, merged_env) do
-        {:ok, _result, body_env_updates} ->
-          # Body completed - execute update and continue
-          # Merge body updates into arith_env
-          updated_arith_env =
-            Enum.reduce(body_env_updates, arith_env, fn {k, v}, acc ->
-              Map.put(acc, k, to_string(v))
-            end)
-
-          # Execute update expression (e.g., "i++")
-          new_arith_env = eval_arith_expr(update, updated_arith_env, session_state)
-
-          # Continue to next iteration
-          c_style_loop(
-            condition,
-            update,
-            body,
-            session_state,
-            new_arith_env,
-            body_env_updates,
-            count + 1
-          )
-
-        {:continue, _result, levels, body_env_updates} ->
           if levels > 1 do
-            {{:continue, %{exit_code: 0}, levels - 1},
-             merge_arith_env(body_env_updates, arith_env), count + 1}
+            {{:continue, %{exit_code: 0}, levels - 1}, updates, count + 1}
           else
             # Continue this loop - execute update and go to next iteration
-            updated_arith_env =
-              Enum.reduce(body_env_updates, arith_env, fn {k, v}, acc ->
-                Map.put(acc, k, to_string(v))
-              end)
-
-            new_arith_env = eval_arith_expr(update, updated_arith_env, session_state)
-
-            c_style_loop(
-              condition,
-              update,
-              body,
-              session_state,
-              new_arith_env,
-              body_env_updates,
-              count + 1
-            )
+            updates = eval_arith_updates(update, updates, session_state)
+            c_style_loop(condition, update, body, session_state, updates, count + 1)
           end
 
-        {:break, result, levels, body_env_updates} ->
+        {:break, result, levels, body_updates} ->
+          updates = Script.merge_state_updates(updates, body_updates)
+
           if levels > 1 do
-            {{:break, result, levels - 1}, merge_arith_env(body_env_updates, arith_env),
-             count + 1}
+            {{:break, result, levels - 1}, updates, count + 1}
           else
-            {{:ok, result}, merge_arith_env(body_env_updates, arith_env), count + 1}
+            {{:ok, result}, updates, count + 1}
           end
 
-        {:exit, result, body_env_updates} ->
-          {{:exit, result}, merge_arith_env(body_env_updates, arith_env), count + 1}
+        {:exit, result, body_updates} ->
+          {{:exit, result}, Script.merge_state_updates(updates, body_updates), count + 1}
+
+        {:return, result} ->
+          {{:return, result}, updates, count + 1}
 
         {:error, _result} ->
           # Continue on error
-          new_arith_env = eval_arith_expr(update, arith_env, session_state)
-          c_style_loop(condition, update, body, session_state, new_arith_env, env_acc, count + 1)
+          updates = eval_arith_updates(update, updates, session_state)
+          c_style_loop(condition, update, body, session_state, updates, count + 1)
       end
     end
   end
 
-  defp build_arith_env(session_state, env_acc) do
-    # Get current variable values as strings for arithmetic evaluation
-    base_env =
-      session_state.variables
-      |> Enum.map(fn {k, v} -> {k, Variable.get(v, nil) || "0"} end)
-      |> Map.new()
+  # Evaluate an arithmetic expression against the loop's state and add the
+  # variables it assigned to the updates
+  defp eval_arith_updates(expr, updates, session_state) do
+    arith_session = Script.apply_updates_to_session(session_state, updates)
+    arith_env = build_arith_env(arith_session)
+    new_env = eval_arith_expr(expr, arith_env, arith_session)
 
-    # Merge with accumulated env values
-    Map.merge(base_env, Map.new(env_acc, fn {k, v} -> {k, to_string(v)} end))
+    changed =
+      for {name, value} <- new_env,
+          value = arith_value(value),
+          arith_value(Map.get(arith_env, name)) != value,
+          into: %{},
+          do: {name, Variable.new(value)}
+
+    Script.merge_state_updates(updates, %{variables: changed})
   end
 
-  defp merge_arith_env(env_acc, arith_env) do
-    Map.merge(env_acc, arith_env)
+  # The arithmetic env can hold Variable structs and non-string values
+  defp arith_value(%Variable{} = var), do: arith_value(Variable.get(var, nil))
+  defp arith_value(value) when is_binary(value), do: value
+  defp arith_value(value) when is_integer(value), do: Integer.to_string(value)
+  defp arith_value(_value), do: ""
+
+  defp build_arith_env(session_state) do
+    # Get current variable values as strings for arithmetic evaluation
+    Map.new(session_state.variables, fn {k, v} -> {k, Variable.get(v, nil) || "0"} end)
   end
 
   # Evaluate arithmetic expression, returning updated env

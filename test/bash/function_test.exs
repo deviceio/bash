@@ -307,4 +307,66 @@ defmodule Bash.AST.FunctionTest do
       assert get_stdout(result) == "Hello World\n"
     end
   end
+
+  describe "redirects on the function definition" do
+    setup :start_session
+
+    test "a heredoc is the function's stdin on every call", %{session: session} do
+      result =
+        run_script(session, """
+        f() { cat; } <<EOF
+        from def
+        EOF
+        f
+        f
+        """)
+
+      assert get_stdout(result) == "from def\nfrom def\n"
+    end
+
+    test "a heredoc after the definition on the same line", %{session: session} do
+      result =
+        run_script(session, """
+        fun() { cat; } <<EOF; echo before; fun; echo after
+        1
+        2
+        EOF
+        """)
+
+      assert get_stdout(result) == "before\n1\n2\nafter\n"
+    end
+
+    test "a heredoc replaces piped stdin", %{session: session} do
+      result =
+        run_script(session, """
+        f() { cat; } <<EOF
+        from def
+        EOF
+        echo piped | f
+        """)
+
+      assert get_stdout(result) == "from def\n"
+    end
+
+    test "output redirects apply to the body", %{session: session} do
+      result = run_script(session, "g() { echo out; echo err >&2; } >/dev/null; g; echo after")
+
+      assert get_stdout(result) == "after\n"
+      assert get_stderr(result) == "err\n"
+    end
+
+    @tag :tmp_dir
+    test "a file is truncated on every call", %{session: session, tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "out.txt")
+      run_script(session, ~s|h() { echo "in h"; } > #{path}; h; h|)
+
+      assert File.read!(path) == "in h\n"
+    end
+
+    test "are kept when formatting" do
+      {:ok, script} = Parser.parse("f() { cat; } <<EOF\nfrom def\nEOF\n")
+
+      assert to_string(script) =~ ~r/^function f \{\n  cat\n\} <<EOF\nfrom def\nEOF\n/
+    end
+  end
 end

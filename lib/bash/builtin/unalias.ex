@@ -16,7 +16,8 @@ defmodule Bash.Builtin.Unalias do
   defbash execute(args, state) do
     case parse_args(args) do
       {:remove_all} ->
-        update_state(alias_updates: :clear_all)
+        aliases = Map.get(state, :aliases, %{})
+        update_state(alias_updates: Map.new(aliases, fn {name, _value} -> {name, nil} end))
 
       {:remove, names} when names != [] ->
         remove_aliases(names, state)

@@ -11,6 +11,10 @@ defmodule Bash.FuzzTest do
   use Bash.SessionCase, async: true
   use ExUnitProperties
 
+  # Generated scripts can redirect to any file name, so sessions run in a
+  # temporary directory instead of the project root
+  @moduletag :tmp_dir
+
   setup :start_session
 
   @bash_special_chars ~c[ |&;()<>$`"'\\!{}*?\#~=%\n\t]
@@ -150,7 +154,7 @@ defmodule Bash.FuzzTest do
     gen all(
           cmd <- simple_command(),
           op <- member_of(~w[> >> < 2> 2>> &> &>>]),
-          target <- member_of(["/dev/null", "/tmp/fuzz_out"])
+          target <- member_of(["/dev/null", "fuzz_out"])
         ) do
       "#{cmd} #{op} #{target}"
     end
@@ -246,7 +250,8 @@ defmodule Bash.FuzzTest do
       Bash.Session.new(
         id: "fuzz_#{System.unique_integer([:positive])}",
         registry: registry_name,
-        supervisor: supervisor_name
+        supervisor: supervisor_name,
+        working_dir: context.tmp_dir
       )
 
     session

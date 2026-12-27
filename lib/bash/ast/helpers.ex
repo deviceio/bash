@@ -12,6 +12,7 @@ defmodule Bash.AST.Helpers do
   alias Bash.Parser
   alias Bash.Parser.VariableExpander
   alias Bash.ProcessSubst
+  alias Bash.Script
   alias Bash.Sink
   alias Bash.Variable
 
@@ -22,8 +23,29 @@ defmodule Bash.AST.Helpers do
     Enum.reject(statements, &match?({:separator, _}, &1))
   end
 
-  # Execute a body (list of statements) and track state changes
-  # Tracks variables (Variable structs) and working_dir
+  # Share a function's, group's or subshell's stdin with the commands in its body.
+  # Binary stdin becomes a StringIO device that builtins, interop calls and
+  # external commands consume in order. Returns {session_state, cleanup_fn}.
+  @doc false
+  def setup_stdin_device(stdin, session_state) when is_binary(stdin) and stdin != "" do
+    {:ok, device} = StringIO.open(stdin)
+
+    session_state =
+      Map.merge(session_state, %{stdin_device: device, external_stdin_device: device})
+
+    {session_state, fn -> StringIO.close(device) end}
+  end
+
+  def setup_stdin_device(%Bash.Pipe{} = pipe, session_state) do
+    {Map.put(session_state, :pipe_stdin, pipe), fn -> :ok end}
+  end
+
+  def setup_stdin_device(_stdin, session_state) do
+    {session_state, fn -> :ok end}
+  end
+
+  # Execute a body (list of statements). Each statement sees the state updates
+  # of the ones before it, including $?, and all of them are returned.
   # Output goes directly to sinks during execution
   def execute_body([], _session_state, var_updates) do
     {:ok, %CommandResult{exit_code: 0}, %{variables: var_updates}}
@@ -31,112 +53,91 @@ defmodule Bash.AST.Helpers do
 
   def execute_body(statements, session_state, var_updates) do
     statements = executable_statements(statements)
-    initial_acc = {var_updates, session_state.working_dir, session_state.options}
+    initial_updates = if var_updates == %{}, do: %{}, else: %{variables: var_updates}
 
-    {final_result, {final_var, final_working_dir, final_options}} =
+    {final_result, final_updates} =
       Enum.reduce_while(
         statements,
-        {{:ok, %CommandResult{exit_code: 0}}, initial_acc},
-        fn stmt, {_last_result, {acc_var, acc_working_dir, acc_options}} ->
-          stmt_session = %{
-            session_state
-            | variables:
-                session_state.variables
-                |> Map.merge(acc_var),
-              working_dir: acc_working_dir,
-              options: acc_options
-          }
+        {{:ok, %CommandResult{exit_code: 0}}, initial_updates},
+        fn stmt, {_last_result, acc} ->
+          stmt_session = Script.apply_updates_to_session(session_state, acc)
 
           Executor.check_cancel(stmt_session)
 
-          case Executor.execute(stmt, stmt_session, nil) do
-            {:ok, result, updates} ->
-              variables_from_stmt = Map.get(updates, :variables, %{})
-              merged_var = Map.merge(acc_var, variables_from_stmt)
-              new_working_dir = Map.get(updates, :working_dir, acc_working_dir)
-              new_options = merge_options(acc_options, updates)
+          case execute_statement(stmt, stmt_session) do
+            {:chain_failed, result, updates} ->
+              acc = acc |> Script.merge_state_updates(updates) |> put_exit_status(result)
+              options = Map.merge(stmt_session.options || %{}, Map.get(updates, :options, %{}))
 
-              if errexit_should_halt?(result, new_options, stmt_session, stmt) do
-                {:halt, {{:errexit, result}, {merged_var, new_working_dir, new_options}}}
+              if errexit_should_halt?(result, options, stmt_session, nil) do
+                {:halt, {{:errexit, result}, acc}}
               else
-                {:cont, {{:ok, result}, {merged_var, new_working_dir, new_options}}}
+                {:cont, {{:ok, result}, acc}}
+              end
+
+            {:ok, result, updates} ->
+              acc = acc |> Script.merge_state_updates(updates) |> put_exit_status(result)
+              options = Map.merge(stmt_session.options || %{}, Map.get(updates, :options, %{}))
+
+              if errexit_should_halt?(result, options, stmt_session, stmt) do
+                {:halt, {{:errexit, result}, acc}}
+              else
+                {:cont, {{:ok, result}, acc}}
               end
 
             {:ok, result} ->
-              if errexit_should_halt?(result, acc_options, stmt_session, stmt) do
-                {:halt, {{:errexit, result}, {acc_var, acc_working_dir, acc_options}}}
+              acc = put_exit_status(acc, result)
+
+              if errexit_should_halt?(result, stmt_session.options, stmt_session, stmt) do
+                {:halt, {{:errexit, result}, acc}}
               else
-                {:cont, {{:ok, result}, {acc_var, acc_working_dir, acc_options}}}
+                {:cont, {{:ok, result}, acc}}
               end
 
             {:error, result, updates} ->
-              variables_from_stmt = Map.get(updates, :variables, %{})
-              merged_var = Map.merge(acc_var, variables_from_stmt)
-              new_working_dir = Map.get(updates, :working_dir, acc_working_dir)
-              new_options = merge_options(acc_options, updates)
-              {:halt, {{:error, result}, {merged_var, new_working_dir, new_options}}}
+              {:halt, {{:error, result}, Script.merge_state_updates(acc, updates)}}
 
             {:error, result} ->
               # Only halt on error when errexit is NOT suppressed.
               # In suppressed contexts (if conditions, while conditions),
               # errors should not halt body execution.
               if Map.get(stmt_session, :errexit_suppressed, 0) > 0 do
-                {:cont, {{:ok, result}, {acc_var, acc_working_dir, acc_options}}}
+                {:cont, {{:ok, result}, put_exit_status(acc, result)}}
               else
-                {:halt, {{:error, result}, {acc_var, acc_working_dir, acc_options}}}
+                {:halt, {{:error, result}, acc}}
               end
 
             {:exit, result} ->
-              {:halt, {{:exit, result}, {acc_var, acc_working_dir, acc_options}}}
+              {:halt, {{:exit, result}, acc}}
 
             {:break, result, levels} ->
-              {:halt, {{:break, result, levels}, {acc_var, acc_working_dir, acc_options}}}
+              {:halt, {{:break, result, levels}, acc}}
 
             {:continue, result, levels} ->
-              {:halt, {{:continue, result, levels}, {acc_var, acc_working_dir, acc_options}}}
+              {:halt, {{:continue, result, levels}, acc}}
 
             {:return, result} ->
-              {:halt, {{:return, result}, {acc_var, acc_working_dir, acc_options}}}
+              {:halt, {{:return, result}, acc}}
 
             {:background, foreground_ast, bg_session_state} ->
-              {:halt,
-               {{:background, foreground_ast, bg_session_state},
-                {acc_var, acc_working_dir, acc_options}}}
+              {:halt, {{:background, foreground_ast, bg_session_state}, acc}}
 
             {:exec, _result} = exec ->
-              {:halt, {exec, {acc_var, acc_working_dir, acc_options}}}
+              {:halt, {exec, acc}}
           end
         end
       )
 
     case final_result do
       {:ok, result} ->
-        state_updates =
-          %{}
-          |> maybe_add_variables(final_var)
-          |> maybe_add_working_dir(final_working_dir, session_state.working_dir)
-          |> maybe_add_options(final_options, session_state.options)
-
-        {:ok, result, state_updates}
+        {:ok, result, final_updates}
 
       {:errexit, result} ->
-        state_updates =
-          %{}
-          |> maybe_add_variables(final_var)
-          |> maybe_add_working_dir(final_working_dir, session_state.working_dir)
-          |> maybe_add_options(final_options, session_state.options)
-
-        {:exit, %{result | exit_code: result.exit_code || 1}, state_updates}
+        {:exit, %{result | exit_code: result.exit_code || 1}, final_updates}
 
       {:error, result} ->
-        state_updates =
-          %{}
-          |> maybe_add_variables(final_var)
-          |> maybe_add_working_dir(final_working_dir, session_state.working_dir)
-          |> maybe_add_options(final_options, session_state.options)
-
-        if map_size(state_updates) > 0 do
-          {:error, result, state_updates}
+        if map_size(final_updates) > 0 do
+          {:error, result, final_updates}
         else
           {:error, result}
         end
@@ -146,24 +147,100 @@ defmodule Bash.AST.Helpers do
     end
   end
 
-  # Add variables to state_updates map if non-empty
-  defp maybe_add_variables(state_updates, variables) when map_size(variables) == 0 do
-    state_updates
+  # Execute one iteration of a loop body. Unlike execute_body, the state updates
+  # made before a break, continue or errexit are returned with the signal:
+  #   {:ok, result, updates} | {:break, result, levels, updates}
+  #   | {:continue, result, levels, updates} | {:exit, result, updates}
+  #   | {:return, result} | {:error, result}
+  @doc false
+  def execute_loop_body(statements, session_state, updates, last_exit \\ 0)
+
+  def execute_loop_body([], _session_state, updates, last_exit) do
+    {:ok, %{exit_code: last_exit}, updates}
   end
 
-  defp maybe_add_variables(state_updates, variables) do
-    Map.put(state_updates, :variables, variables)
+  def execute_loop_body([stmt | rest], session_state, updates, _last_exit) do
+    stmt_session = Script.apply_updates_to_session(session_state, updates)
+
+    case execute_statement(stmt, stmt_session) do
+      {:chain_failed, result, stmt_updates} ->
+        updates = updates |> Script.merge_state_updates(stmt_updates) |> put_exit_status(result)
+        options = Map.merge(stmt_session.options || %{}, Map.get(stmt_updates, :options, %{}))
+
+        if errexit_should_halt?(result, options, stmt_session, nil) do
+          {:exit, %{exit_code: result.exit_code}, updates}
+        else
+          execute_loop_body(rest, session_state, updates, result.exit_code || 0)
+        end
+
+      {:ok, result, stmt_updates} ->
+        updates = updates |> Script.merge_state_updates(stmt_updates) |> put_exit_status(result)
+        options = Map.merge(stmt_session.options || %{}, Map.get(stmt_updates, :options, %{}))
+
+        if errexit_should_halt?(result, options, stmt_session, stmt) do
+          {:exit, %{exit_code: result.exit_code}, updates}
+        else
+          execute_loop_body(rest, session_state, updates, result.exit_code || 0)
+        end
+
+      {:ok, result} ->
+        updates = put_exit_status(updates, result)
+
+        if errexit_should_halt?(result, stmt_session.options, stmt_session, stmt) do
+          {:exit, %{exit_code: result.exit_code}, updates}
+        else
+          execute_loop_body(rest, session_state, updates, result.exit_code || 0)
+        end
+
+      {:break, result, levels} ->
+        {:break, %{exit_code: result.exit_code}, levels, merge_signal_updates(updates, result)}
+
+      {:continue, result, levels} ->
+        {:continue, %{exit_code: result.exit_code}, levels, merge_signal_updates(updates, result)}
+
+      {:return, result} ->
+        {:return, result}
+
+      {:exit, result} ->
+        {:exit, %{exit_code: result.exit_code}, updates}
+
+      {:exit, result, stmt_updates} ->
+        {:exit, %{exit_code: result.exit_code}, Script.merge_state_updates(updates, stmt_updates)}
+
+      {:error, result} ->
+        {:error, result}
+
+      {:error, result, _stmt_updates} ->
+        {:error, result}
+    end
   end
 
-  # Add working_dir to state_updates if it changed
-  defp maybe_add_working_dir(state_updates, working_dir, original_working_dir)
-       when working_dir == original_working_dir do
-    state_updates
+  # An && / || chain whose last command fails returns {:error, ...} so errexit
+  # can tell it from a short-circuited one. In a body that failure is an
+  # ordinary non-zero status, so it comes back as :chain_failed and the body
+  # goes on unless errexit applies.
+  @doc false
+  def execute_statement(%AST.Compound{kind: :operand} = stmt, session_state) do
+    case Executor.execute(stmt, session_state, nil) do
+      {:error, result, updates} -> {:chain_failed, result, updates}
+      other -> other
+    end
   end
 
-  defp maybe_add_working_dir(state_updates, working_dir, _original_working_dir) do
-    Map.put(state_updates, :working_dir, working_dir)
+  def execute_statement(stmt, session_state), do: Executor.execute(stmt, session_state, nil)
+
+  # break/continue from inside an if or loop carry that node's state updates
+  defp merge_signal_updates(updates, %{state_updates: stmt_updates}) when is_map(stmt_updates) do
+    Script.merge_state_updates(updates, stmt_updates)
   end
+
+  defp merge_signal_updates(updates, _result), do: updates
+
+  defp put_exit_status(updates, %{exit_code: exit_code}) when is_integer(exit_code) do
+    Script.merge_state_updates(updates, %{special_vars_updates: %{"?" => exit_code}})
+  end
+
+  defp put_exit_status(updates, _result), do: updates
 
   @doc false
   def errexit_should_halt?(result, options, session_state) do
@@ -186,21 +263,6 @@ defmodule Bash.AST.Helpers do
   @doc false
   def suppress_errexit(session_state) do
     Map.update(session_state, :errexit_suppressed, 1, &(&1 + 1))
-  end
-
-  defp merge_options(_current_options, %{options: new_options}) when is_map(new_options) do
-    new_options
-  end
-
-  defp merge_options(current_options, _updates), do: current_options
-
-  defp maybe_add_options(state_updates, options, original_options)
-       when options == original_options do
-    state_updates
-  end
-
-  defp maybe_add_options(state_updates, options, _original_options) do
-    Map.put(state_updates, :options, options)
   end
 
   # Helper to convert Word to string, expanding variables and command substitution
@@ -1959,8 +2021,13 @@ defmodule Bash.AST.Helpers do
   # Also collects env_updates from arithmetic expansions like $((n++))
   def expand_word_list(items, session_state) do
     result =
-      Enum.flat_map_reduce(items, %{}, fn item, acc_updates ->
+      items
+      |> Enum.map(&expand_quoted_at(&1, session_state))
+      |> Enum.flat_map_reduce(%{}, fn item, acc_updates ->
         case item do
+          {:at_fields, fields} ->
+            {fields, acc_updates}
+
           %AST.Word{quoted: :none} = word ->
             is_assignment = assignment_word?(word)
 
@@ -2020,6 +2087,80 @@ defmodule Bash.AST.Helpers do
     end
   catch
     :brace_expansion_error -> :brace_expansion_error
+  end
+
+  # "$@" and "${arr[@]}" inside double quotes expand to one word per value.
+  # Text before them joins the first word and text after joins the last. With
+  # no values and no other text in the word, the word expands to no words.
+  defp expand_quoted_at(%AST.Word{quoted: :double, parts: parts} = word, session_state) do
+    if Enum.any?(parts, &at_part?/1) do
+      {:at_fields, parts |> Enum.map(&{&1, :double}) |> at_fields(session_state)}
+    else
+      word
+    end
+  end
+
+  defp expand_quoted_at(%AST.Word{quoted: :none, parts: parts} = word, session_state) do
+    quoted_parts =
+      Enum.flat_map(parts, fn
+        {:double_quoted, inner} -> Enum.map(inner, &{&1, :double})
+        part -> [{part, :none}]
+      end)
+
+    if Enum.any?(quoted_parts, fn {part, quoted} -> quoted == :double and at_part?(part) end) do
+      {:at_fields, at_fields(quoted_parts, session_state)}
+    else
+      word
+    end
+  end
+
+  defp expand_quoted_at(item, _session_state), do: item
+
+  defp at_part?({:variable, %AST.Variable{name: "@", subscript: nil, expansion: nil}}), do: true
+  defp at_part?({:variable, %AST.Variable{subscript: :all_values, expansion: nil}}), do: true
+
+  defp at_part?({:variable, %AST.Variable{subscript: :all_values, expansion: {:list_keys}}}),
+    do: true
+
+  defp at_part?(_part), do: false
+
+  defp at_fields(quoted_parts, session_state) do
+    {fields, only_empty_at?} =
+      Enum.reduce(quoted_parts, {[""], true}, fn {part, quoted},
+                                                 {[current | done], only_empty?} ->
+        if quoted == :double and at_part?(part) do
+          case at_values(part, session_state) do
+            [] -> {[current | done], only_empty?}
+            [first | rest] -> {Enum.reduce(rest, [current <> first | done], &[&1 | &2]), false}
+          end
+        else
+          text = word_to_string(%AST.Word{parts: [part], quoted: quoted}, session_state)
+          {[current <> text | done], false}
+        end
+      end)
+
+    if only_empty_at?, do: [], else: Enum.reverse(fields)
+  end
+
+  defp at_values({:variable, %AST.Variable{name: "@"}}, session_state) do
+    session_state |> Map.get(:positional_params, [[]]) |> List.first() |> Kernel.||([])
+  end
+
+  defp at_values({:variable, %AST.Variable{name: name, expansion: {:list_keys}}}, session_state) do
+    array_keys(session_state, name)
+  end
+
+  defp at_values({:variable, %AST.Variable{name: name}}, session_state) do
+    case resolve_variable(session_state, name) do
+      nil ->
+        []
+
+      %Variable{attributes: %{array_type: nil}} = var ->
+        if value = Variable.get(var, nil), do: [value], else: []
+
+      %Variable{} = var ->
+        Variable.all_values(var)
+    end
   end
 
   # Check if a Word contains any double-quoted parts
@@ -2434,24 +2575,25 @@ defmodule Bash.AST.Helpers do
   # List array indices (for indexed arrays) or keys (for associative arrays)
   # ${!arr[@]} or ${!arr[*]}
   defp list_array_keys(session_state, var_name) do
+    session_state |> array_keys(var_name) |> Enum.join(" ")
+  end
+
+  defp array_keys(session_state, var_name) do
     case resolve_variable(session_state, var_name) do
       nil ->
-        ""
+        []
 
       %Variable{attributes: %{array_type: :indexed}} = var ->
         var
         |> Variable.all_keys()
         |> Enum.sort_by(&String.to_integer/1)
-        |> Enum.join(" ")
 
       %Variable{attributes: %{array_type: :associative}} = var ->
-        var
-        |> Variable.all_keys()
-        |> Enum.join(" ")
+        Variable.all_keys(var)
 
       %Variable{} ->
         # Scalar variable treated as single-element array with index 0
-        "0"
+        ["0"]
     end
   end
 

@@ -690,9 +690,10 @@ defmodule Bash.Script do
 
   # Merge state updates from a statement into accumulated updates
   # Handles env_updates, var_updates, and function_updates specially by merging the inner maps
-  defp merge_state_updates(acc, stmt_updates) when map_size(stmt_updates) == 0, do: acc
+  @doc false
+  def merge_state_updates(acc, stmt_updates) when map_size(stmt_updates) == 0, do: acc
 
-  defp merge_state_updates(acc, stmt_updates) do
+  def merge_state_updates(acc, stmt_updates) do
     # Merge var_updates by combining the inner maps
     var_updates =
       Map.merge(
@@ -705,6 +706,12 @@ defmodule Bash.Script do
       Map.merge(
         Map.get(acc, :function_updates, %{}),
         Map.get(stmt_updates, :function_updates, %{})
+      )
+
+    alias_updates =
+      Map.merge(
+        Map.get(acc, :alias_updates, %{}),
+        Map.get(stmt_updates, :alias_updates, %{})
       )
 
     # Merge options by combining the inner maps
@@ -747,6 +754,13 @@ defmodule Bash.Script do
       end
 
     merged =
+      if map_size(alias_updates) > 0 do
+        Map.put(merged, :alias_updates, alias_updates)
+      else
+        Map.delete(merged, :alias_updates)
+      end
+
+    merged =
       if map_size(options) > 0 do
         Map.put(merged, :options, options)
       else
@@ -770,7 +784,8 @@ defmodule Bash.Script do
   end
 
   # Apply accumulated updates to session state for subsequent statements
-  defp apply_updates_to_session(session_state, updates) do
+  @doc false
+  def apply_updates_to_session(session_state, updates) do
     var_updates = Map.get(updates, :variables, %{})
     function_updates = Map.get(updates, :function_updates, %{})
     options_updates = Map.get(updates, :options, nil)
@@ -787,6 +802,12 @@ defmodule Bash.Script do
       session_state
       |> Map.get(:functions, %{})
       |> Map.merge(function_updates)
+      |> Map.reject(fn {_k, v} -> is_nil(v) end)
+
+    new_aliases =
+      session_state
+      |> Map.get(:aliases, %{})
+      |> Map.merge(Map.get(updates, :alias_updates, %{}))
       |> Map.reject(fn {_k, v} -> is_nil(v) end)
 
     # Merge options if present
@@ -878,6 +899,7 @@ defmodule Bash.Script do
     session_state
     |> maybe_update(:variables, new_variables, session_state.variables)
     |> maybe_update(:functions, new_functions, Map.get(session_state, :functions, %{}))
+    |> maybe_update(:aliases, new_aliases, Map.get(session_state, :aliases, %{}))
     |> maybe_update(:options, new_options, Map.get(session_state, :options, %{}))
     |> maybe_update(:special_vars, new_special_vars, Map.get(session_state, :special_vars, %{}))
     |> maybe_update(

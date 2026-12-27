@@ -24,6 +24,7 @@ defmodule Bash.AST.Case do
   alias Bash.AST
   alias Bash.AST.Helpers
   alias Bash.CommandResult
+  alias Bash.Script
   alias Bash.Statement
 
   @type terminator :: :break | :fallthrough | :continue_matching
@@ -58,9 +59,9 @@ defmodule Bash.AST.Case do
     )
   end
 
-  defp execute_case_clauses([], _match_value, _session_state, variables) do
+  defp execute_case_clauses([], _match_value, _session_state, updates) do
     # No matching clause found - return success with exit code 0
-    {:ok, %CommandResult{exit_code: 0}, %{variables: variables}}
+    {:ok, %CommandResult{exit_code: 0}, updates}
   end
 
   # Handle 3-tuple format with terminator
@@ -68,70 +69,66 @@ defmodule Bash.AST.Case do
          [{patterns, body, terminator} | rest],
          match_value,
          session_state,
-         variables
+         updates
        ) do
-    if Enum.any?(patterns, &Helpers.pattern_matches?(&1, match_value, session_state)) do
-      execute_matched_clause(body, terminator, rest, match_value, session_state, variables)
+    clause_session = Script.apply_updates_to_session(session_state, updates)
+
+    if Enum.any?(patterns, &Helpers.pattern_matches?(&1, match_value, clause_session)) do
+      execute_matched_clause(body, terminator, rest, match_value, session_state, updates)
     else
       # Pattern doesn't match - try next clause
-      execute_case_clauses(rest, match_value, session_state, variables)
+      execute_case_clauses(rest, match_value, session_state, updates)
     end
   end
 
   # Handle legacy 2-tuple format (for backwards compatibility)
-  defp execute_case_clauses([{patterns, body} | rest], match_value, session_state, variables) do
+  defp execute_case_clauses([{patterns, body} | rest], match_value, session_state, updates) do
     execute_case_clauses(
       [{patterns, body, :break} | rest],
       match_value,
       session_state,
-      variables
+      updates
     )
   end
 
-  # Execute a matched clause and handle terminator behavior
-  defp execute_matched_clause(body, terminator, rest, match_value, session_state, variables) do
-    case Helpers.execute_body(body, session_state, variables) do
-      {:ok, result, updates} ->
-        new_env = Map.get(updates, :variables, variables)
+  # Execute a matched clause and handle terminator behavior. Each body sees the
+  # state updates of the bodies before it, and all of them are returned.
+  defp execute_matched_clause(body, terminator, rest, match_value, session_state, updates) do
+    body_session = Script.apply_updates_to_session(session_state, updates)
 
-        case terminator do
-          :break ->
-            {:ok, result, %{variables: new_env}}
+    case Helpers.execute_body(body, body_session, %{}) do
+      {:ok, result, body_updates} ->
+        updates = Script.merge_state_updates(updates, body_updates)
 
-          :fallthrough ->
-            case rest do
-              [] ->
-                {:ok, result, %{variables: new_env}}
+        case {terminator, rest} do
+          {:break, _rest} ->
+            {:ok, result, updates}
 
-              [{_patterns, next_body, next_terminator} | next_rest] ->
-                execute_matched_clause(
-                  next_body,
-                  next_terminator,
-                  next_rest,
-                  match_value,
-                  session_state,
-                  new_env
-                )
+          {_terminator, []} ->
+            {:ok, result, updates}
 
-              [{_patterns, next_body} | next_rest] ->
-                execute_matched_clause(
-                  next_body,
-                  :break,
-                  next_rest,
-                  match_value,
-                  session_state,
-                  new_env
-                )
-            end
+          {:fallthrough, [{_patterns, next_body, next_terminator} | next_rest]} ->
+            execute_matched_clause(
+              next_body,
+              next_terminator,
+              next_rest,
+              match_value,
+              session_state,
+              updates
+            )
 
-          :continue_matching ->
-            case rest do
-              [] ->
-                {:ok, result, %{variables: new_env}}
+          {:fallthrough, [{_patterns, next_body} | next_rest]} ->
+            execute_matched_clause(
+              next_body,
+              :break,
+              next_rest,
+              match_value,
+              session_state,
+              updates
+            )
 
-              _ ->
-                execute_case_clauses(rest, match_value, session_state, new_env)
-            end
+          {:continue_matching, rest} ->
+            execute_case_clauses(rest, match_value, session_state, updates)
         end
 
       error ->
