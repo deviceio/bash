@@ -29,6 +29,11 @@ defmodule Bash.Interop do
 
   Then callable from Bash as `myapp.greet "World"`.
 
+  With `namespace: nil`, each function is called by its bare name instead, so
+  `defbash jq(args, state)` is called as `jq`. Shell functions still take
+  precedence over it, and its name can't be a builtin's or another loaded
+  module's.
+
   ## I/O Functions
 
   Inside `defbash` functions, use the `Bash` module for I/O:
@@ -168,7 +173,8 @@ defmodule Bash.Interop do
 
   ## Options
 
-    * `:namespace` - Required. The namespace prefix for bash calls.
+    * `:namespace` - Required. The namespace prefix for bash calls, or `nil`
+      to call each function by its bare name.
     * `:on_define` - Optional. A callback function invoked at compile time when
       each `defbash` function is defined. Receives `(function_name, module)` and
       should return a metadata map or `nil`. This allows external modules to
@@ -246,8 +252,36 @@ defmodule Bash.Interop do
 
       @doc false
       def __bash_call__(name, _args, _stdin, _state) do
-        {:exit, 127, stderr: "#{@namespace}.#{name}: function not found\n"}
+        {:exit, 127,
+         stderr: "#{Bash.Interop.command_name(@namespace, name)}: function not found\n"}
       end
+    end
+  end
+
+  @doc false
+  def command_name(nil = _namespace, function_name), do: function_name
+  def command_name(namespace, function_name), do: namespace <> "." <> function_name
+
+  @doc false
+  def resolve(session_state, command_name) do
+    with :not_found <- resolve_namespaced(session_state, command_name) do
+      resolve_bare(session_state, command_name)
+    end
+  end
+
+  defp resolve_namespaced(session_state, command_name) do
+    with [namespace, function_name] <- String.split(command_name, ".", parts: 2),
+         {:ok, module} <- Map.fetch(Map.get(session_state, :elixir_modules, %{}), namespace) do
+      {:ok, module, function_name}
+    else
+      _ -> :not_found
+    end
+  end
+
+  defp resolve_bare(session_state, command_name) do
+    case Map.fetch(Map.get(session_state, :interop_commands, %{}), command_name) do
+      {:ok, module} -> {:ok, module, command_name}
+      :error -> :not_found
     end
   end
 

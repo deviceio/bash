@@ -275,6 +275,25 @@ Bash.stdout(result)
 #=> "HELLO\n"
 ```
 
+With `namespace: nil`, each function is called by its bare name. A shell
+function with the same name still takes precedence, and loading the module
+raises if a name is a builtin or another loaded module already defines it:
+
+```elixir
+defmodule MyApp.Commands do
+  use Bash.Interop, namespace: nil
+
+  defbash upcase(_args, _state) do
+    {:ok, Enum.map(Bash.stream(:stdin), &String.upcase/1)}
+  end
+end
+
+{:ok, session} = Bash.Session.new(apis: [MyApp.Commands])
+{:ok, result, _} = Bash.run("echo hello | upcase", session)
+Bash.stdout(result)
+#=> "HELLO\n"
+```
+
 ### Command Policies
 
 Control which external OS commands a session can execute. Builtins, shell functions,
